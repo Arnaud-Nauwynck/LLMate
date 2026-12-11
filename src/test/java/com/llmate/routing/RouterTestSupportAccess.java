@@ -78,6 +78,15 @@ public final class RouterTestSupportAccess {
         return of(a);
     }
 
+    /** Every answer is the same tool call {@code name(arguments)}: the last scripted behaviour repeats. */
+    public static Fixture scriptedToolAlways(String id, String name, String arguments) {
+        var call = new com.llmate.model.LlmToolCall("call_1", name, arguments);
+        var a = new RouterTestSupport.FakeAdapter(id).then(() -> new com.llmate.model.LlmChatResponse("id", id, "m",
+                List.of(new com.llmate.model.LlmChoice(0, new com.llmate.model.LlmMessage(com.llmate.model.MessageRole.ASSISTANT,
+                        "", List.of(call), null, null), "tool_calls")), com.llmate.model.LlmUsage.of(1, 1), java.time.Instant.now()));
+        return of(a);
+    }
+
     public static Fixture streaming(String id, String... deltas) {
         return of(new RouterTestSupport.FakeAdapter(id).thenStream(() -> RouterTestSupport.tokens(id, deltas)));
     }

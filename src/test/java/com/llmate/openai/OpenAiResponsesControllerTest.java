@@ -79,9 +79,11 @@ class OpenAiResponsesControllerTest {
                 .andExpect(status().isNotFound())
                 .andExpect(jsonPath("$.error.param").value("previous_response_id"))
                 .andExpect(jsonPath("$.error.code").value("not_found"));
-        mvc(f).perform(post("/v1/responses").contentType(MediaType.APPLICATION_JSON)
-                .content("{\"model\":\"a/m\",\"input\":\"hi\",\"tools\":[{\"type\":\"computer_use\"}]}"))
-                .andExpect(status().isBadRequest())
+        // built-in tools go to an openai-passthrough deployment; there is none here
+        MockMvc m = mvc(f);
+        var started = m.perform(post("/v1/responses").contentType(MediaType.APPLICATION_JSON)
+                .content("{\"model\":\"a/m\",\"input\":\"hi\",\"tools\":[{\"type\":\"computer_use\"}]}")).andReturn();
+        m.perform(asyncDispatch(started)).andExpect(status().isBadRequest())
                 .andExpect(jsonPath("$.error.param").value("tools"));
     }
 
@@ -96,12 +98,70 @@ class OpenAiResponsesControllerTest {
         org.assertj.core.api.Assertions.assertThat(chat).containsEntry("parallel_tool_calls", false)
                 .containsEntry("service_tier", "flex");
         for (var bad : List.of(Map.<String, Object>of("include", List.of("file_search_call.results")),
-                Map.<String, Object>of("prompt", Map.of("id", "p")), Map.<String, Object>of("truncation", "auto"))) {
+                Map.<String, Object>of("prompt", Map.of("id", "p")))) {
             var b = new java.util.LinkedHashMap<String, Object>(body);
             b.putAll(bad);
             org.assertj.core.api.Assertions.assertThatThrownBy(() -> OpenAiResponsesController.toChatBody(b, List.of()))
                     .isInstanceOf(OpenAiController.OpenAiBadRequest.class);
         }
+    }
+
+    /** Six items of which the oldest five are too long for a window of 100 tokens (the check allows window x 2). */
+    private static String longHistoryInput() {
+        var sb = new StringBuilder("[");
+        for (int i = 0; i < 5; i++) {
+            sb.append("{\"role\":\"user\",\"content\":\"").append("a".repeat(400)).append("\"},");
+        }
+        return sb.append("{\"role\":\"user\",\"content\":\"hi\"}]").toString();
+    }
+
+    @Test
+    void truncationAutoDropsTheOldestItemsUntilThePromptFits() throws Exception {
+        var f = RouterTestSupportAccess.scriptedWith("a", "ok", p -> p.getRouting().getMaxInputTokens().put("a/m", 100));
+        MockMvc m = mvc(f);
+        String out = call(m, "{\"model\":\"a/m\",\"truncation\":\"auto\",\"input\":" + longHistoryInput() + "}");
+        assertThat((String) com.jayway.jsonpath.JsonPath.read(out, "$.truncation")).isEqualTo("auto");
+        assertThat((String) com.jayway.jsonpath.JsonPath.read(out, "$.output[0].content[0].text")).isEqualTo("ok");
+        // the newest item is always sent; the older ones are dropped until the prompt fits
+        assertThat(f.lastRequest().getMessages()).hasSizeLessThan(6);
+        assertThat(f.lastRequest().getMessages().get(f.lastRequest().getMessages().size() - 1).getContent()).isEqualTo("hi");
+    }
+
+    @Test
+    void truncationDisabledStillFailsWithContextLengthExceeded() throws Exception {
+        var f = RouterTestSupportAccess.scriptedWith("a", "ok", p -> p.getRouting().getMaxInputTokens().put("a/m", 100));
+        MockMvc m = mvc(f);
+        var started = m.perform(post("/v1/responses").contentType(MediaType.APPLICATION_JSON)
+                .content("{\"model\":\"a/m\",\"input\":" + longHistoryInput() + "}"))
+                .andExpect(request().asyncStarted()).andReturn();
+        m.perform(asyncDispatch(started)).andExpect(status().isBadRequest())
+                .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.content()
+                        .string(org.hamcrest.Matchers.containsString("context_length_exceeded")));
+    }
+
+    @Test
+    void truncationAutoIsRefusedWithMcpOrFileSearch() throws Exception {
+        MockMvc m = mvc(RouterTestSupportAccess.scripted("a", "ok"));
+        m.perform(post("/v1/responses").contentType(MediaType.APPLICATION_JSON)
+                .content("{\"model\":\"a/m\",\"input\":\"x\",\"truncation\":\"auto\","
+                        + "\"tools\":[{\"type\":\"file_search\"}]}"))
+                .andExpect(status().isBadRequest())
+                .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.content()
+                        .string(org.hamcrest.Matchers.containsString("truncation 'auto' is not supported")));
+    }
+
+    @Test
+    void harmlessIncludeValuesAreAcceptedAndUnknownOnesStillRefused() {
+        var body = new java.util.LinkedHashMap<String, Object>();
+        body.put("model", "a/m");
+        body.put("input", "hi");
+        for (String v : OpenAiResponsesController.HARMLESS_INCLUDE) {
+            body.put("include", List.of(v));
+            OpenAiResponsesController.toChatBody(body, List.of());
+        }
+        body.put("include", List.of("message.output_text.logprobs", "no.such.value"));
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> OpenAiResponsesController.toChatBody(body, List.of()))
+                .isInstanceOf(OpenAiController.OpenAiBadRequest.class);
     }
 
     @Test

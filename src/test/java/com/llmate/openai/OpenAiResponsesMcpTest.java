@@ -24,6 +24,59 @@ import org.springframework.test.web.servlet.setup.MockMvcBuilders;
 class OpenAiResponsesMcpTest {
 
     @Test
+    void maxToolCallsCapsTheMcpLoopAndTheExtraCallsAreIgnored() throws Exception {
+        List<String> methods = new ArrayList<>();
+        ObjectMapper om = new ObjectMapper();
+        HttpServer srv = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        srv.createContext("/mcp", ex -> {
+            Map<?, ?> req = om.readValue(ex.getRequestBody(), Map.class);
+            String method = (String) req.get("method");
+            methods.add(method);
+            String result = switch (method) {
+                case "initialize" -> "{\"protocolVersion\":\"2025-03-26\",\"capabilities\":{}}";
+                case "tools/list" -> "{\"tools\":[{\"name\":\"add\",\"inputSchema\":{\"type\":\"object\"}}]}";
+                case "tools/call" -> "{\"content\":[{\"type\":\"text\",\"text\":\"42\"}]}";
+                default -> null;
+            };
+            if (result == null) {
+                ex.sendResponseHeaders(202, -1);
+            } else {
+                byte[] b = ("{\"jsonrpc\":\"2.0\",\"id\":" + req.get("id") + ",\"result\":" + result + "}").getBytes();
+                ex.getResponseHeaders().add("Content-Type", "application/json");
+                ex.sendResponseHeaders(200, b.length);
+                ex.getResponseBody().write(b);
+            }
+            ex.close();
+        });
+        srv.start();
+        try {
+            // the fake model asks for calc__add on every answer
+            var f = RouterTestSupportAccess.scriptedToolAlways("a", "calc__add", "{\"a\":1}");
+            var props = new com.llmate.config.LlmateProperties();
+            var s = new com.llmate.config.LlmateProperties.McpServer();
+            s.setName("calc");
+            s.setUrl("http://127.0.0.1:" + srv.getAddress().getPort() + "/mcp");
+            props.getMcp().getServers().add(s);
+            var c = new OpenAiResponsesController(f.gateway());
+            c.setMcp(new McpRegistry(props));
+            MockMvc m = MockMvcBuilders.standaloneSetup(c).setControllerAdvice(new OpenAiExceptionHandler()).build();
+            String tool = "{\"type\":\"mcp\",\"server_label\":\"calc\",\"server_url\":\"llmate_mcp/calc\",\"require_approval\":\"never\"}";
+            var started = m.perform(post("/v1/responses").contentType(MediaType.APPLICATION_JSON)
+                    .content("{\"model\":\"a/m\",\"input\":\"loop\",\"max_tool_calls\":2,\"tools\":[" + tool + "]}"))
+                    .andExpect(request().asyncStarted()).andReturn();
+            String out = m.perform(asyncDispatch(started)).andExpect(status().isOk()).andReturn().getResponse().getContentAsString();
+            assertThat(methods.stream().filter("tools/call"::equals).count()).isEqualTo(2);
+            assertThat(f.callCount()).isEqualTo(3);
+            assertThat((String) JsonPath.read(out, "$.status")).isEqualTo("completed");
+            assertThat((Integer) JsonPath.read(out, "$.max_tool_calls")).isEqualTo(2);
+            List<String> types = JsonPath.read(out, "$.output[*].type");
+            assertThat(types).containsExactly("mcp_list_tools", "mcp_call", "mcp_call", "message");
+        } finally {
+            srv.stop(0);
+        }
+    }
+
+    @Test
     void mcpToolsAreListedCalledAndTheAnswerFollows() throws Exception {
         List<String> methods = new ArrayList<>();
         ObjectMapper om = new ObjectMapper();

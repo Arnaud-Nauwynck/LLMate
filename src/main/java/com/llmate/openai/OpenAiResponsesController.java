@@ -18,8 +18,10 @@ import java.util.*;
 /**
  * Stateless OpenAI Responses API ({@code POST /v1/responses}), bridged to the chat path: the request is translated to
  * a chat-completions body (same routing, fallbacks, limits, cost), the answer is translated back to {@code output}
- * items. {@code background:true} runs the call on this instance and is polled with GET (cancel disposes it). Not supported (400): {@code store}-backed features ({@code previous_response_id}, {@code conversation}),
- * and built-in tools (only {@code function} tools are bridged).
+ * items. {@code background:true} runs the call on this instance and is polled with GET (cancel disposes it).
+ * {@code previous_response_id} / {@code conversation} use LLMate's stores. {@code mcp}, {@code file_search} and
+ * {@code web_search} are bridged; other built-in tools are forwarded raw to an {@code openai-passthrough} deployment
+ * ({@link ResponsesForwarder}), else refused (400).
  */
 @RestController
 @RequestMapping("/v1")
@@ -36,6 +38,15 @@ public class OpenAiResponsesController {
         this.gateway = gateway;
         this.store = store;
         this.conversations = conversations;
+        this.forwarder = new ResponsesForwarder(gateway, new WireIdAffinity());
+    }
+
+    /** Built-in tools the bridge cannot run go to openai-passthrough deployments; their ids are kept in this affinity. */
+    private ResponsesForwarder forwarder;
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    void setAffinity(WireIdAffinity affinity) {
+        this.forwarder = new ResponsesForwarder(gateway, affinity);
     }
 
     public OpenAiResponsesController(LlmGateway gateway) {
@@ -45,10 +56,22 @@ public class OpenAiResponsesController {
     @PostMapping("/responses")
     public Mono<ResponseEntity<Object>> responses(@RequestBody Map<String, Object> body,
             @RequestHeader Map<String, String> headers) {
+        java.util.Optional<String> hosted = ResponsesForwarder.hostedTool(body);
+        boolean upstreamPrevious = body.get("previous_response_id") instanceof String prev && store.load(prev).isEmpty()
+                && forwarder != null && forwardedId(prev);
+        if (hosted.isPresent() || upstreamPrevious) {
+            String tool = hosted.orElse("previous_response_id");
+            return Mono.fromCallable(() -> forwarder.create(body, tool)).subscribeOn(reactor.core.scheduler.Schedulers.boundedElastic());
+        }
         String convId = conversationId(body);
         List<Map<String, Object>> history = convId != null ? conversationHistory(convId) : historyOf(body);
         Map<String, Object> chatBody = toChatBody(body, history);
         LlmChatRequest req = OpenAiController.toChatRequest(chatBody, headers);
+        boolean truncate = "auto".equals(body.get("truncation"));
+        if (truncate && (hasMcp(body) || hasFileSearch(body))) {
+            throw new OpenAiController.OpenAiBadRequest("truncation 'auto' is not supported with 'mcp' or 'file_search'",
+                    "truncation", "unsupported_parameter");
+        }
         boolean stream = Boolean.TRUE.equals(body.get("stream"));
         boolean keep = !Boolean.FALSE.equals(body.get("store"));
         String respId = newId("resp_");
@@ -97,7 +120,7 @@ public class OpenAiResponsesController {
             Map<String, Object> queued = response(body, respId, null, now, "queued", null, List.of(), null);
             queued.put("background", true);
             store.save(respId, new ResponseStore.Entry(queued, inputs, List.of()));
-            running.put(respId, Mono.fromCallable(() -> gateway.chat(req))
+            running.put(respId, Mono.fromCallable(() -> chatFitting(req, truncate))
                     .subscribeOn(reactor.core.scheduler.Schedulers.boundedElastic())
                     .doFinally(sig -> running.remove(respId))
                     .subscribe(r -> finishBackground(body, respId, r, saver, now),
@@ -106,7 +129,7 @@ public class OpenAiResponsesController {
         }
         if (!stream) {
             return Mono.fromCallable(() -> {
-                LlmChatResponse r = gateway.chat(req);
+                LlmChatResponse r = chatFitting(req, truncate);
                 boolean cut = r.getChoices() != null && !r.getChoices().isEmpty() && r.getChoices().get(0).getFinishReason() != null
                         && Set.of("length", "max_tokens").contains(r.getChoices().get(0).getFinishReason().toLowerCase(Locale.ROOT));
                 List<Map<String, Object>> output = outputOf(r, customToolNames(body));
@@ -117,7 +140,7 @@ public class OpenAiResponsesController {
                         .contentType(MediaType.APPLICATION_JSON).<Object>body(resp);
             }).subscribeOn(reactor.core.scheduler.Schedulers.boundedElastic());
         }
-        return gateway.chatStreamPlanAsync(req).map(plan -> OpenAiController.withRateLimit(ResponseEntity.ok(), gateway, plan.primary())
+        return planFitting(req, truncate).map(plan ->OpenAiController.withRateLimit(ResponseEntity.ok(), gateway, plan.primary())
                 .contentType(MediaType.TEXT_EVENT_STREAM)
                 .header("x-llmate-primary", plan.primary())
                 .<Object>body(sse(plan.flux(), body, req.getModel(), respId, saver)));
@@ -133,15 +156,21 @@ public class OpenAiResponsesController {
             Map<String, String> headers, String respId, Saver saver) {
         LlmChatResponse first = gateway.chat(req);
         LlmMessage m1 = first.getChoices() == null || first.getChoices().isEmpty() ? null : first.getChoices().get(0).getMessage();
+        Integer cap = maxToolCalls(body);
         List<LlmToolCall> fsCalls = m1 == null || !m1.hasToolCalls() ? List.of()
                 : m1.getToolCalls().stream().filter(c -> FILE_SEARCH_FN.equals(c.name())).toList();
+        if (cap != null && fsCalls.size() > cap) {
+            fsCalls = fsCalls.subList(0, cap); // max_tool_calls: the further calls are ignored
+        }
         String fallbackQuery = body.get("input") instanceof String s ? s : "";
         boolean withResults = body.get("include") instanceof List<?> inc && inc.contains("file_search_call.results");
         LlmChatResponse last = first;
         List<String> queries = new ArrayList<>();
         List<com.llmate.rag.LlmRagService.Hit> hits = new ArrayList<>();
         if (fsCalls.isEmpty()) {
-            queries.add(fallbackQuery);
+            if (cap == null || cap > 0) {
+                queries.add(fallbackQuery);
+            }
         } else {
             Map<String, Object> chat2 = new LinkedHashMap<>(chatBody);
             chat2.remove("tools");
@@ -298,6 +327,8 @@ public class OpenAiResponsesController {
         List<Map<String, Object>> messages = new ArrayList<>((List<Map<String, Object>>) chatBody.get("messages"));
         LlmChatResponse r = null;
         int max = Math.max(1, mcp.maxRounds());
+        Integer cap = maxToolCalls(body);
+        int executed = 0;
         for (int round = 1; round <= max; round++) {
             chat.put("messages", messages);
             if (round == max) {
@@ -312,7 +343,16 @@ public class OpenAiResponsesController {
                 output.addAll(items(m == null || m.getContent() == null ? "" : m.getContent(), own, customToolNames(body)));
                 break;
             }
+            if (cap != null && executed >= cap) {
+                // max_tool_calls reached: the further calls the model asks for are ignored and the answer ends here
+                output.addAll(items(m == null || m.getContent() == null ? "" : m.getContent(), List.of(), customToolNames(body)));
+                break;
+            }
             for (LlmToolCall c : calls) {
+                if (cap != null && executed >= cap) {
+                    break;
+                }
+                executed++;
                 McpBinding b = bindings.get(c.name());
                 String text;
                 String error = null;
@@ -354,6 +394,65 @@ public class OpenAiResponsesController {
         saver.save(resp, answerOf(output));
         return OpenAiController.withRateLimit(ResponseEntity.ok(), gateway, r.getServedBy())
                 .contentType(MediaType.APPLICATION_JSON).<Object>body(resp);
+    }
+
+    /**
+     * Blocking chat call. With {@code truncation:"auto"}, a CONTEXT_WINDOW_EXCEEDED refusal drops the oldest non-system item
+     * and retries, until the prompt fits or nothing older is left to drop (then the refusal is raised, as with "disabled").
+     */
+    private LlmChatResponse chatFitting(LlmChatRequest req, boolean truncate) {
+        while (true) {
+            try {
+                return gateway.chat(req);
+            } catch (LlmException e) {
+                if (!truncate || e.failureKind() != com.llmate.exception.LlmFailureKind.CONTEXT_WINDOW_EXCEEDED || !dropOldest(req)) {
+                    throw e;
+                }
+            }
+        }
+    }
+
+    /** Streaming counterpart of {@link #chatFitting}: the refusal comes out of the stream plan, before any token is sent. */
+    private Mono<LlmGateway.StreamPlan> planFitting(LlmChatRequest req, boolean truncate) {
+        return Mono.defer(() -> gateway.chatStreamPlanAsync(req)).onErrorResume(LlmException.class, e ->
+                truncate && e.failureKind() == com.llmate.exception.LlmFailureKind.CONTEXT_WINDOW_EXCEEDED && dropOldest(req)
+                        ? planFitting(req, true) : Mono.error(e));
+    }
+
+    /**
+     * Drops the oldest non-system message of {@code req}, with the tool results of a dropped call; the newest message is kept.
+     * @return false when there is nothing older to drop
+     */
+    private static boolean dropOldest(LlmChatRequest req) {
+        List<LlmMessage> msgs = new ArrayList<>(req.getMessages());
+        for (int i = 0; i < msgs.size() - 1; i++) {
+            LlmMessage m = msgs.get(i);
+            if (m.getRole() == MessageRole.SYSTEM) {
+                continue;
+            }
+            int end = i + 1;
+            if (m.hasToolCalls()) {
+                while (end < msgs.size() - 1 && msgs.get(end).getRole() == MessageRole.TOOL) {
+                    end++;
+                }
+            }
+            msgs.subList(i, end).clear();
+            req.setMessages(msgs);
+            return true;
+        }
+        return false;
+    }
+
+    /** {@code max_tool_calls}: the cap on built-in tool calls executed in one response, or null when absent. */
+    static Integer maxToolCalls(Map<String, Object> body) {
+        Object v = body.get("max_tool_calls");
+        if (v == null) {
+            return null;
+        }
+        if (v instanceof Number n && n.longValue() >= 0 && n.doubleValue() == n.longValue()) {
+            return (int) Math.min(n.longValue(), Integer.MAX_VALUE);
+        }
+        throw new OpenAiController.OpenAiBadRequest("'max_tool_calls' must be a non-negative integer", "max_tool_calls", "invalid_value");
     }
 
     private static String searchOutput(List<com.llmate.rag.LlmRagService.Hit> hits) {
@@ -407,20 +506,39 @@ public class OpenAiResponsesController {
         void save(Map<String, Object> response, Map<String, Object> assistantMessage);
     }
 
+    /** True when a wire deployment created the response {@code id} (a forwarded built-in tool call). */
+    private boolean forwardedId(String id) {
+        return forwarder.byIdKnown(id);
+    }
+
+    /** The answer of the wire deployment that created {@code id}, when LLMate's store does not hold it. */
+    private java.util.Optional<ResponseEntity<Object>> upstream(String method, String id, String suffix, String query) {
+        return store.load(id).isPresent() ? java.util.Optional.empty() : forwarder.byId(method, id, suffix, query);
+    }
+
     @GetMapping("/responses/{id}")
-    public Map<String, Object> get(@PathVariable String id) {
-        return entry(id).response();
+    public ResponseEntity<Object> get(@PathVariable String id, jakarta.servlet.http.HttpServletRequest http) {
+        return upstream("GET", id, null, http.getQueryString()).orElseGet(() -> ResponseEntity.ok(entry(id).response()));
     }
 
     @DeleteMapping("/responses/{id}")
-    public Map<String, Object> delete(@PathVariable String id) {
+    public ResponseEntity<Object> delete(@PathVariable String id) {
+        var up = upstream("DELETE", id, null, null);
+        if (up.isPresent()) {
+            return up.get();
+        }
         entry(id);
         store.delete(id);
-        return Map.of("id", id, "object", "response", "deleted", true);
+        return ResponseEntity.ok(Map.of("id", id, "object", "response", "deleted", true));
     }
 
     @PostMapping("/responses/{id}/cancel")
-    public Map<String, Object> cancel(@PathVariable String id) {
+    public ResponseEntity<Object> cancel(@PathVariable String id) {
+        var up = upstream("POST", id, "/cancel", null);
+        return up.orElseGet(() -> ResponseEntity.ok(cancelLocal(id)));
+    }
+
+    private Map<String, Object> cancelLocal(String id) {
         ResponseStore.Entry e = entry(id);
         if (!Boolean.TRUE.equals(e.response().get("background"))) {
             throw new OpenAiController.OpenAiBadRequest("Only responses created with the background parameter set to true can be cancelled.",
@@ -441,8 +559,13 @@ public class OpenAiResponsesController {
     }
 
     @GetMapping("/responses/{id}/input_items")
-    public Map<String, Object> inputItems(@PathVariable String id, @RequestParam(defaultValue = "20") int limit,
-            @RequestParam(defaultValue = "desc") String order) {
+    public ResponseEntity<Object> inputItems(@PathVariable String id, @RequestParam(defaultValue = "20") int limit,
+            @RequestParam(defaultValue = "desc") String order, jakarta.servlet.http.HttpServletRequest http) {
+        return upstream("GET", id, "/input_items", http.getQueryString())
+                .orElseGet(() -> ResponseEntity.ok(localInputItems(id, limit, order)));
+    }
+
+    private Map<String, Object> localInputItems(String id, int limit, String order) {
         List<Map<String, Object>> items = new ArrayList<>(entry(id).inputItems());
         if ("desc".equalsIgnoreCase(order)) {
             Collections.reverse(items);
@@ -579,6 +702,13 @@ public class OpenAiResponsesController {
     // ── request translation ──────────────────────────────────────────
 
     static final String FILE_SEARCH_FN = "llmate_file_search";
+    /**
+     * {@code include} values accepted without error (as LiteLLM does). They are ignored, except that
+     * {@code message.output_text.logprobs} is honoured once an adapter returns logprobs.
+     */
+    static final Set<String> HARMLESS_INCLUDE = Set.of("reasoning.encrypted_content", "message.output_text.logprobs",
+            "web_search_call.action.sources", "message.input_image.image_url", "computer_call_output.output.image_url",
+            "code_interpreter_call.outputs");
 
     /** Function tool standing in for {@code file_search} (LiteLLM's emulation: one function, queries array). */
     private static final Map<String, Object> FILE_SEARCH_TOOL = Map.of("type", "function", "function", Map.of(
@@ -640,13 +770,13 @@ public class OpenAiResponsesController {
         }
         if (b.get("include") instanceof List<?> inc) {
             for (Object o : inc) {
+                if (HARMLESS_INCLUDE.contains(o)) {
+                    continue;
+                }
                 if (!"file_search_call.results".equals(o) || !hasFileSearch(b)) {
                     throw new OpenAiController.OpenAiBadRequest("'include' value '" + o + "' is not supported", "include", "unsupported_parameter");
                 }
             }
-        }
-        if ("auto".equals(b.get("truncation"))) {
-            throw new OpenAiController.OpenAiBadRequest("truncation 'auto' is not supported", "truncation", "unsupported_parameter");
         }
         if (b.get("max_output_tokens") != null) {
             c.put("max_completion_tokens", b.get("max_output_tokens"));
@@ -1045,6 +1175,7 @@ public class OpenAiResponsesController {
         m.put("incomplete_details", incompleteReason == null ? null : Map.of("reason", incompleteReason));
         m.put("instructions", req.get("instructions"));
         m.put("max_output_tokens", req.get("max_output_tokens"));
+        m.put("max_tool_calls", req.get("max_tool_calls"));
         m.put("model", model != null ? model : req.get("model"));
         m.put("output", output);
         m.put("parallel_tool_calls", req.getOrDefault("parallel_tool_calls", true));
@@ -1056,7 +1187,7 @@ public class OpenAiResponsesController {
         m.put("tool_choice", req.getOrDefault("tool_choice", "auto"));
         m.put("tools", req.getOrDefault("tools", List.of()));
         m.put("top_p", req.get("top_p"));
-        m.put("truncation", "disabled");
+        m.put("truncation", req.get("truncation") == null ? "disabled" : req.get("truncation"));
         m.put("usage", usage == null ? null : usage(usage));
         m.put("user", req.get("user"));
         m.put("metadata", req.getOrDefault("metadata", Map.of()));

@@ -1,0 +1,148 @@
+package com.llmate.routing;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.asyncDispatch;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.delete;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
+
+import com.llmate.config.LlmateProperties;
+import com.llmate.model.*;
+import com.llmate.openai.OpenAiExceptionHandler;
+import com.llmate.openai.OpenAiResponsesController;
+import com.llmate.openai.ResponseStore;
+import com.llmate.openai.ConversationStore;
+import com.llmate.openai.WireIdAffinity;
+import com.llmate.provider.LlmProviderAdapter;
+import com.llmate.provider.ProviderClientFactory;
+import com.llmate.provider.ProviderRegistry;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Set;
+import org.junit.jupiter.api.Test;
+import org.springframework.http.MediaType;
+import org.springframework.test.web.servlet.MockMvc;
+import org.springframework.test.web.servlet.setup.MockMvcBuilders;
+
+/** /v1/responses with built-in tools (code_interpreter...) goes raw to an openai-passthrough deployment (R3). */
+class ResponsesHostedToolsForwardTest {
+
+    static final class Wire implements LlmProviderAdapter {
+        final List<LlmPassthroughRequest> calls = new ArrayList<>();
+        final Set<LlmCapability> caps;
+        String id = "w";
+        String answer = """
+            {"id":"resp_up1","object":"response","status":"completed","output":[{"type":"code_interpreter_call"}],
+             "usage":{"input_tokens":1000,"output_tokens":500,"total_tokens":1500}}""";
+        String events = """
+            event: response.created
+            data: {"type":"response.created","response":{"id":"resp_up2","status":"in_progress"}}
+
+            event: response.completed
+            data: {"type":"response.completed","response":{"id":"resp_up2","status":"completed","usage":{"input_tokens":10,"output_tokens":5}}}
+
+            """;
+
+        Wire(Set<LlmCapability> caps) {
+            this.caps = caps;
+        }
+
+        @Override public String providerId() { return id; }
+        @Override public Set<LlmCapability> capabilities() { return caps; }
+        @Override public LlmChatResponse chat(LlmChatRequest r) { throw new UnsupportedOperationException(); }
+        @Override public LlmPassthroughResponse passthrough(LlmPassthroughRequest r) {
+            calls.add(r);
+            if (r.stream()) {
+                return new LlmPassthroughResponse(200, "text/event-stream", null,
+                        new java.io.ByteArrayInputStream(events.getBytes(StandardCharsets.UTF_8)));
+            }
+            String body = r.method().equals("POST") && r.path().equals("/responses") ? answer
+                    : "{\"id\":\"resp_up1\",\"object\":\"response\",\"read\":\"" + r.method() + " " + r.path() + "\"}";
+            return new LlmPassthroughResponse(200, "application/json", body.getBytes(StandardCharsets.UTF_8));
+        }
+    }
+
+    private static MockMvc mvc(Wire w) {
+        LlmateProperties props = new LlmateProperties();
+        var e = new LlmateProperties.ModelEntry();
+        e.setName("g");
+        e.setModel("gpt-5");
+        e.setBaseUrl("http://x");
+        props.setModelList(List.of(e));
+        ProviderClientFactory factory = new ProviderClientFactory() {
+            @Override public String providerType() { return "openai-compatible"; }
+            @Override public LlmProviderAdapter create(Deployment d) { w.id = d.id(); return w; }
+        };
+        ProviderRegistry registry = new ProviderRegistry(List.of());
+        DeploymentRegistry dr = new DeploymentRegistry(props, registry, List.of(factory), () -> 0.1);
+        LlmRouter router = new LlmRouter(registry, props, dr);
+        var gateway = new com.llmate.gateway.LlmGateway(router, registry, List.of(), new com.llmate.memory.LlmChatMemoryService(),
+                props, new RetryPolicy(props), RoutingMetrics.none(), d -> { }, () -> 0.0);
+        var c = new OpenAiResponsesController(gateway, new ResponseStore(), new ConversationStore());
+        return MockMvcBuilders.standaloneSetup(c).setControllerAdvice(new OpenAiExceptionHandler()).build();
+    }
+
+    @Test
+    void codeInterpreterIsForwardedAndItsIdReadBackUpstream() throws Exception {
+        Wire w = new Wire(Set.of(LlmCapability.PASSTHROUGH, LlmCapability.CHAT));
+        MockMvc m = mvc(w);
+        var started = m.perform(post("/v1/responses").contentType(MediaType.APPLICATION_JSON).content("""
+                {"model":"g","input":"plot sin(x)","tools":[{"type":"code_interpreter","container":{"type":"auto"}}]}"""))
+                .andReturn();
+        m.perform(asyncDispatch(started)).andExpect(status().isOk())
+                .andExpect(jsonPath("$.id").value("resp_up1"))
+                .andExpect(jsonPath("$.output[0].type").value("code_interpreter_call"));
+        LlmPassthroughRequest c = w.calls.get(0);
+        assertThat(c.path()).isEqualTo("/responses");
+        assertThat(new String(c.body(), StandardCharsets.UTF_8)).contains("\"model\":\"gpt-5\"", "\"code_interpreter\"");
+
+        m.perform(get("/v1/responses/resp_up1")).andExpect(status().isOk())
+                .andExpect(jsonPath("$.read").value("GET /responses/resp_up1"));
+        m.perform(get("/v1/responses/resp_up1/input_items?limit=5")).andExpect(status().isOk())
+                .andExpect(jsonPath("$.read").value("GET /responses/resp_up1/input_items"));
+        assertThat(w.calls.get(2).query()).isEqualTo("limit=5");
+        m.perform(delete("/v1/responses/resp_up1")).andExpect(status().isOk())
+                .andExpect(jsonPath("$.read").value("DELETE /responses/resp_up1"));
+
+        // a follow-up naming the upstream response goes upstream too, even without built-in tools
+        var next = m.perform(post("/v1/responses").contentType(MediaType.APPLICATION_JSON)
+                .content("{\"model\":\"g\",\"input\":\"again\",\"previous_response_id\":\"resp_up1\"}")).andReturn();
+        m.perform(asyncDispatch(next)).andExpect(status().isOk());
+        assertThat(w.calls.get(w.calls.size() - 1).path()).isEqualTo("/responses");
+
+        // unknown ids stay a local 404
+        m.perform(get("/v1/responses/resp_nope")).andExpect(status().isNotFound());
+    }
+
+    @Test
+    void streamIsRelayedEventByEvent() throws Exception {
+        Wire w = new Wire(Set.of(LlmCapability.PASSTHROUGH, LlmCapability.CHAT));
+        MockMvc m = mvc(w);
+        var started = m.perform(post("/v1/responses").contentType(MediaType.APPLICATION_JSON).content("""
+                {"model":"g","input":"draw","stream":true,"tools":[{"type":"image_generation"}]}""")).andReturn();
+        var res = m.perform(asyncDispatch(started)).andExpect(status().isOk()).andReturn().getResponse();
+        assertThat(res.getContentType()).startsWith("text/event-stream");
+        String out = res.getContentAsString();
+        for (int i = 0; i < 100 && !out.contains("response.completed"); i++) {
+            Thread.sleep(20);
+            out = res.getContentAsString();
+        }
+        assertThat(out).contains("event:response.created", "\"id\":\"resp_up2\"", "event:response.completed");
+        assertThat(w.calls.get(0).stream()).isTrue();
+        m.perform(get("/v1/responses/resp_up2")).andExpect(status().isOk());
+    }
+
+    @Test
+    void withoutAWireDeploymentTheToolIsRefused() throws Exception {
+        Wire w = new Wire(Set.of(LlmCapability.CHAT));
+        MockMvc m = mvc(w);
+        var started = m.perform(post("/v1/responses").contentType(MediaType.APPLICATION_JSON).content("""
+                {"model":"g","input":"x","tools":[{"type":"computer_use_preview"}]}""")).andReturn();
+        m.perform(asyncDispatch(started)).andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.error.param").value("tools"));
+        assertThat(w.calls).isEmpty();
+    }
+}

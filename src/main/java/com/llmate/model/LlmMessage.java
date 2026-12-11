@@ -39,6 +39,17 @@ public class LlmMessage {
     private List<String> imageDetails;
     /** OpenAI message {@code name} (participant name); null when none. Sent only by the OpenAI wire mapping. */
     private String name;
+    /**
+     * Assistant message only: OpenAI {@code message.audio} of an audio answer ({@code modalities:["text","audio"]}):
+     * {@code id}, {@code data} (base64), {@code expires_at}, {@code transcript}; null when none.
+     */
+    private Map<String, Object> audioOutput;
+
+    public LlmMessage(MessageRole role, String content, List<LlmToolCall> toolCalls, String toolCallId, List<String> images,
+                      List<String> audio, List<String> video, String refusal, List<Map<String, Object>> files,
+                      List<String> imageDetails, String name) {
+        this(role, content, toolCalls, toolCallId, images, audio, video, refusal, files, imageDetails, name, null);
+    }
 
     public LlmMessage(MessageRole role, String content, List<LlmToolCall> toolCalls, String toolCallId, List<String> images,
                       List<String> audio, List<String> video, String refusal, List<Map<String, Object>> files,

@@ -10,7 +10,7 @@ import java.util.Optional;
  * Prompt-cache token counts, read from the provider's native usage object (Spring AI keeps it opaque): OpenAI style
  * {@code promptTokensDetails().cachedTokens()} (already inside the prompt count) and Anthropic style
  * {@code cacheReadInputTokens()} / {@code cacheCreationInputTokens()} (reported next to the prompt count, so they
- * are added to it). Tolerant: a native object without these accessors leaves the usage unchanged.
+ * are added to it), and the OpenAI audio token counts of the prompt and the completion. Tolerant: a native object without these accessors leaves the usage unchanged.
  */
 public final class UsageDetails {
 
@@ -28,6 +28,8 @@ public final class UsageDetails {
         long read = 0;
         long write = 0;
         boolean separate = false;
+        Object pd = call(nativeUsage, "promptTokensDetails");
+        Long ai = pd == null ? null : number(pd, "audioTokens");
         Long r = number(nativeUsage, "cacheReadInputTokens");
         Long w = number(nativeUsage, "cacheCreationInputTokens");
         if (r != null || w != null) {
@@ -42,14 +44,16 @@ public final class UsageDetails {
         Object cd = call(nativeUsage, "completionTokensDetails");
         Long rt = cd == null ? null : number(cd, "reasoningTokens");
         int reasoning = rt == null ? 0 : (int) (long) rt;
+        Long ao = cd == null ? null : number(cd, "audioTokens");
+        int audioIn = ai == null ? 0 : (int) (long) ai;
+        int audioOut = ao == null ? 0 : (int) (long) ao;
         Double cost = reportedCost(nativeUsage);
-        if (read <= 0 && write <= 0 && reasoning <= 0 && cost == null) {
+        if (read <= 0 && write <= 0 && reasoning <= 0 && cost == null && audioIn <= 0 && audioOut <= 0) {
             return base;
         }
         int prompt = base.getPromptTokens() + (separate ? (int) (read + write) : 0);
-        LlmUsage out = new LlmUsage(prompt, base.getCompletionTokens(), prompt + base.getCompletionTokens(),
-                (int) read, (int) write, reasoning, cost);
-        return out;
+        return new LlmUsage(prompt, base.getCompletionTokens(), prompt + base.getCompletionTokens(),
+                (int) read, (int) write, reasoning, cost, audioIn, audioOut);
     }
 
     /**

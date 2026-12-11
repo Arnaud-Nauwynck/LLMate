@@ -250,6 +250,10 @@ public class OpenAiController {
                 String content = c.getMessage() == null ? null : c.getMessage().getContent();
                 msg.put("content", calls && (content == null || content.isEmpty()) ? null : content);
                 msg.put("refusal", c.getMessage() == null ? null : c.getMessage().getRefusal());
+                if (c.getMessage() != null && c.getMessage().getAudioOutput() != null) {
+                    msg.put("content", null);
+                    msg.put("audio", c.getMessage().getAudioOutput());
+                }
                 if (calls) {
                     msg.put("tool_calls", ChatMessageDto.from(c.getMessage()).getToolCalls());
                 }
@@ -287,15 +291,17 @@ public class OpenAiController {
         m.put("prompt_tokens", u.getPromptTokens());
         m.put("completion_tokens", u.getCompletionTokens());
         m.put("total_tokens", u.getTotalTokens());
-        m.put("prompt_tokens_details", Map.of("cached_tokens", u.getCachedTokens()));
-        m.put("completion_tokens_details", Map.of("reasoning_tokens", u.getReasoningTokens()));
+        m.put("prompt_tokens_details", Map.of("cached_tokens", u.getCachedTokens(), "audio_tokens", u.getAudioPromptTokens()));
+        m.put("completion_tokens_details", Map.of("reasoning_tokens", u.getReasoningTokens(),
+                "audio_tokens", u.getAudioCompletionTokens()));
         return m;
     }
 
     /** Chat fields with no internal counterpart: forwarded as provider options (adapters that know them use them). */
     private static final List<String> PASSTHROUGH = List.of("frequency_penalty", "presence_penalty", "logit_bias",
             "logprobs", "top_logprobs", "parallel_tool_calls", "service_tier", "verbosity", "prompt_cache_key",
-            "prompt_cache_retention", "safety_identifier", "metadata", "store", "web_search_options", "prediction");
+            "prompt_cache_retention", "safety_identifier", "metadata", "store", "web_search_options", "prediction",
+            "modalities", "audio");
 
     /** Deprecated {@code functions} / {@code function_call} rewritten as {@code tools} / {@code tool_choice}. */
     @SuppressWarnings("unchecked")
@@ -337,7 +343,13 @@ public class OpenAiController {
             if ("developer".equals(mm.get("role"))) {
                 mm.put("role", "system");
             }
-            messages.add(MAPPER.convertValue(mm, ChatMessageDto.class).toModel());
+            // assistant `audio: {id}`: a previous audio answer referenced in the history (sent by the wire mapping only)
+            Object audioRef = "assistant".equals(mm.get("role")) ? mm.remove("audio") : null;
+            LlmMessage lm = MAPPER.convertValue(mm, ChatMessageDto.class).toModel();
+            if (audioRef instanceof Map<?, ?> a && a.get("id") instanceof String id && !id.isBlank()) {
+                lm.setAudioOutput(Map.of("id", id));
+            }
+            messages.add(lm);
         }
         Map<String, Object> opts = new LinkedHashMap<>();
         if (b.get("x_llmate") instanceof Map<?, ?> x) {

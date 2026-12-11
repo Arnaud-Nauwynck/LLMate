@@ -1418,15 +1418,26 @@ public class DeploymentRegistry {
         });
     }
 
-    /** {input, output, cacheRead, cacheWrite[, tierTokens, inAbove, outAbove, cacheReadAbove, cacheWriteAbove]}, NaN = unknown. */
+    /**
+     * {input, output, cacheRead, cacheWrite[, tierTokens, inAbove, outAbove, cacheReadAbove, cacheWriteAbove[,
+     * audioIn, audioOut]]}, NaN = unknown (see {@link CostCalculator#of}).
+     */
     private static double[] priceOf(ModelCatalog.Info i) {
         double[] base = {i.inCost() == null ? 0 : i.inCost(), i.outCost() == null ? 0 : i.outCost(),
                 nan(i.cacheReadCost()), nan(i.cacheWriteCost())};
-        if (i.tierTokens() == null) {
+        boolean audio = i.audioOutCost() != null || (i.audioInCost() != null && "chat".equals(i.mode()));
+        if (i.tierTokens() == null && !audio) {
             return base;
         }
-        return new double[] {base[0], base[1], base[2], base[3], i.tierTokens(), nan(i.inCostAbove()), nan(i.outCostAbove()),
-                nan(i.cacheReadCostAbove()), nan(i.cacheWriteCostAbove())};
+        double[] tiered = {base[0], base[1], base[2], base[3], i.tierTokens() == null ? Double.NaN : i.tierTokens(),
+                nan(i.inCostAbove()), nan(i.outCostAbove()), nan(i.cacheReadCostAbove()), nan(i.cacheWriteCostAbove())};
+        if (!audio) {
+            return tiered;
+        }
+        double[] out = java.util.Arrays.copyOf(tiered, 11);
+        out[9] = nan(i.audioInCost());
+        out[10] = nan(i.audioOutCost());
+        return out;
     }
 
     private static double nan(Double d) {
@@ -1528,7 +1539,7 @@ public class DeploymentRegistry {
                 o[0] != null ? o[0] : i.vision(), o[1] != null ? o[1] : i.tools(), o[2] != null ? o[2] : i.json(),
                 i.cacheReadCost(), i.cacheWriteCost(), i.tierTokens(), i.inCostAbove(), i.outCostAbove(),
                 i.cacheReadCostAbove(), i.cacheWriteCostAbove(), i.imageCost(), i.charCost(), i.imageCostBySize(), o[4] != null ? o[4] : i.reasoning(), i.secondCost(), o[3] != null ? o[3] : i.audioInput(),
-                i.assistantPrefill(), i.audioInCost(), o.length > 5 && o[5] != null ? o[5] : i.videoInput()));
+                i.assistantPrefill(), i.audioInCost(), o.length > 5 && o[5] != null ? o[5] : i.videoInput(), i.audioOutCost()));
     }
 
     /** Context window configured on the deployment a resolution points to, or null. */

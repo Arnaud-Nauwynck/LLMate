@@ -21,6 +21,16 @@ public class LlmUsage {
     private int reasoningTokens;
     /** Cost (USD) the provider reported with the response (OpenRouter-style {@code usage.cost}); null when absent. */
     private Double reportedCost;
+    /** Prompt tokens that are audio ({@code prompt_tokens_details.audio_tokens}, a subset of {@code promptTokens}). */
+    private int audioPromptTokens;
+    /** Completion tokens that are audio ({@code completion_tokens_details.audio_tokens}, a subset of {@code completionTokens}). */
+    private int audioCompletionTokens;
+
+    public LlmUsage(int promptTokens, int completionTokens, int totalTokens, int cachedTokens, int cacheCreationTokens,
+            int reasoningTokens, Double reportedCost) {
+        this(promptTokens, completionTokens, totalTokens, cachedTokens, cacheCreationTokens, reasoningTokens, reportedCost,
+                0, 0);
+    }
 
     public LlmUsage(int promptTokens, int completionTokens, int totalTokens, int cachedTokens, int cacheCreationTokens,
             int reasoningTokens) {

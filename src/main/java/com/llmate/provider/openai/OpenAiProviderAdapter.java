@@ -602,7 +602,7 @@ public class OpenAiProviderAdapter implements LlmProviderAdapter {
         }
         return new LlmChatResponse(UUID.randomUUID().toString(), providerId(), req.getModel(),
                 spring.getResults().size() > 1 ? com.llmate.provider.OpenAiChatSupport.choices(spring)
-                : List.of(new LlmChoice(0, assistantMessage(spring, content), finishReason)),
+                : List.of(new LlmChoice(0, com.llmate.provider.OpenAiChatSupport.assistant(spring, content), finishReason)),
                 usage, Instant.now());
     }
 
@@ -610,12 +610,4 @@ public class OpenAiProviderAdapter implements LlmProviderAdapter {
         return ProviderErrorClassifier.classify(provider, ex);
     }
 
-  private static LlmMessage assistantMessage(ChatResponse spring, String content) {
-    LlmMessage m = LlmMessage.assistant(content);
-    if (spring.getResult() != null) {
-      m.setToolCalls(com.llmate.provider.OpenAiChatSupport.toolCalls(spring.getResult().getOutput()));
-      m.setRefusal(com.llmate.provider.OpenAiChatSupport.refusal(spring.getResult().getOutput()));
-    }
-    return m;
-  }
 }

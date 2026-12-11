@@ -165,8 +165,77 @@ public final class OpenAiChatSupport {
                 extra.put(k, o.get(k));
             }
         }
+        applyAudioOutput(opts, o, extra);
         if (!extra.isEmpty()) {
             opts.extraBody(extra);
+        }
+    }
+
+    /**
+     * OpenAI {@code message.audio} of a generation: Spring AI puts the clip in the assistant message media (id = audio
+     * id), the expiry in the generation metadata ({@code audioExpiresAt}) and the transcript in the text when the
+     * message has no text content. Null when the answer has no audio.
+     */
+    static java.util.Map<String, Object> audioOutput(org.springframework.ai.chat.model.Generation g) {
+        if (g == null || g.getOutput() == null || g.getOutput().getMedia() == null) {
+            return null;
+        }
+        for (Media media : g.getOutput().getMedia()) {
+            if (!"audio".equals(media.getMimeType().getType())) {
+                continue;
+            }
+            byte[] bytes;
+            try {
+                bytes = media.getDataAsByteArray();
+            } catch (RuntimeException e) {
+                continue;
+            }
+            java.util.Map<String, Object> a = new java.util.LinkedHashMap<>();
+            a.put("id", media.getId());
+            a.put("data", Base64.getEncoder().encodeToString(bytes));
+            Object exp = g.getMetadata() == null ? null : g.getMetadata().get("audioExpiresAt");
+            a.put("expires_at", exp instanceof Number n ? n.longValue() : exp);
+            a.put("transcript", g.getOutput().getText() == null ? "" : g.getOutput().getText());
+            return a;
+        }
+        return null;
+    }
+
+    /**
+     * {@code modalities} and {@code audio} ({@code voice}, {@code format}) of an audio answer. Spring AI reads the clip
+     * back only when they are set as its options, which know a fixed list of voices and formats; any other value is sent
+     * as extra body (the call goes through, the clip is not returned).
+     */
+    @SuppressWarnings("unchecked")
+    static void applyAudioOutput(OpenAiChatOptions.Builder opts, java.util.Map<String, Object> o, java.util.Map<String, Object> extra) {
+        Object modalities = o.get("modalities");
+        Object audio = o.get("audio");
+        if (modalities == null && audio == null) {
+            return;
+        }
+        OpenAiChatOptions.AudioParameters params = null;
+        if (audio instanceof java.util.Map<?, ?> a) {
+            try {
+                params = new OpenAiChatOptions.AudioParameters(
+                        OpenAiChatOptions.AudioParameters.Voice.valueOf(String.valueOf(a.get("voice")).toUpperCase(java.util.Locale.ROOT)),
+                        OpenAiChatOptions.AudioParameters.AudioResponseFormat.valueOf(
+                                String.valueOf(a.get("format")).toUpperCase(java.util.Locale.ROOT)));
+            } catch (IllegalArgumentException e) {
+                params = null;
+            }
+        }
+        if ((audio == null || params != null) && modalities instanceof List<?> l) {
+            opts.outputModalities(l.stream().map(String::valueOf).toList());
+            if (params != null) {
+                opts.outputAudio(params);
+            }
+        } else {
+            if (modalities != null) {
+                extra.put("modalities", modalities);
+            }
+            if (audio != null) {
+                extra.put("audio", audio);
+            }
         }
     }
 
@@ -183,6 +252,7 @@ public final class OpenAiChatSupport {
             com.llmate.model.LlmMessage m = com.llmate.model.LlmMessage.assistant(text);
             m.setToolCalls(toolCalls(g.getOutput()));
             m.setRefusal(refusal(g.getOutput()));
+            m.setAudioOutput(audioOutput(g));
             String fr = g.getMetadata() == null || g.getMetadata().getFinishReason() == null ? "stop"
                     : g.getMetadata().getFinishReason().toLowerCase(java.util.Locale.ROOT);
             out.add(new com.llmate.model.LlmChoice(i++, m, fr));
@@ -285,6 +355,7 @@ public final class OpenAiChatSupport {
         if (spring.getResult() != null) {
             m.setToolCalls(toolCalls(spring.getResult().getOutput()));
             m.setRefusal(refusal(spring.getResult().getOutput()));
+            m.setAudioOutput(audioOutput(spring.getResult()));
         }
         return m;
     }

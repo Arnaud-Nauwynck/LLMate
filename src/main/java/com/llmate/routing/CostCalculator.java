@@ -7,7 +7,8 @@ import com.llmate.model.LlmUsage;
  * unpriced call has no cost ({@code null}, never 0).
  *
  * <p>A price is {@code {input, output}} or {@code {input, output, cacheRead, cacheWrite}}; a missing or NaN cache
- * price bills the cached tokens at the input price. Cached tokens are part of the prompt tokens.
+ * price bills the cached tokens at the input price. Cached tokens are part of the prompt tokens. A price of 11 entries
+ * also carries the audio input / output token prices (indexes 9, 10; NaN = the text price).
  */
 public final class CostCalculator {
 
@@ -47,6 +48,8 @@ public final class CostCalculator {
         if (price == null || price.length < 2 || usage == null) {
             return null;
         }
+        double audioInPrice = price.length >= 11 ? price[9] : Double.NaN;
+        double audioOutPrice = price.length >= 11 ? price[10] : Double.NaN;
         if (price.length >= 9 && usage.getPromptTokens() > price[4]) {
             // LiteLLM: above the threshold the whole call is billed at the higher tier; missing entries keep the base price
             double[] t = price.clone();
@@ -60,9 +63,16 @@ public final class CostCalculator {
         int read = Math.max(0, usage.getCachedTokens());
         int write = Math.max(0, usage.getCacheCreationTokens());
         int plain = Math.max(0, usage.getPromptTokens() - read - write);
+        // LiteLLM generic_cost_per_token: uncached audio prompt tokens and audio completion tokens have their own price
+        // (input_cost_per_audio_token / output_cost_per_audio_token), falling back to the text price
+        int audioIn = Math.min(Math.max(0, usage.getAudioPromptTokens()), plain);
+        int audioOut = Math.min(Math.max(0, usage.getAudioCompletionTokens()), Math.max(0, usage.getCompletionTokens()));
+        double inAudio = Double.isNaN(audioInPrice) ? price[0] : audioInPrice;
+        double outAudio = Double.isNaN(audioOutPrice) ? price[1] : audioOutPrice;
         double readPrice = price.length > 2 && !Double.isNaN(price[2]) ? price[2] : price[0];
         double writePrice = price.length > 3 && !Double.isNaN(price[3]) ? price[3] : price[0];
-        return new Cost(plain * price[0] / 1_000_000d, usage.getCompletionTokens() * price[1] / 1_000_000d,
+        return new Cost(((plain - audioIn) * price[0] + audioIn * inAudio) / 1_000_000d,
+                ((usage.getCompletionTokens() - audioOut) * price[1] + audioOut * outAudio) / 1_000_000d,
                 read * readPrice / 1_000_000d, write * writePrice / 1_000_000d);
     }
 

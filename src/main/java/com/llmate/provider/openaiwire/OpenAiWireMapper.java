@@ -35,7 +35,8 @@ public final class OpenAiWireMapper {
     /** Fields of {@code providerOptions} copied verbatim into the request body (OpenAI sampling and behaviour fields). */
     static final List<String> PASSTHROUGH_OPTIONS = List.of("frequency_penalty", "presence_penalty", "logit_bias",
             "logprobs", "top_logprobs", "parallel_tool_calls", "service_tier", "verbosity", "prompt_cache_key", "n",
-            "prediction", "web_search_options", "safety_identifier", "prompt_cache_retention", "store");
+            "prediction", "web_search_options", "safety_identifier", "prompt_cache_retention", "store", "modalities",
+            "audio");
 
     static final ObjectMapper JSON = new ObjectMapper()
             .configure(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES, false);
@@ -142,6 +143,9 @@ public final class OpenAiWireMapper {
                     }
                     out.put("tool_calls", tc);
                 }
+                if (m.getAudioOutput() != null && m.getAudioOutput().get("id") instanceof String id) {
+                    out.put("audio", Map.of("id", id)); // OpenAI: a previous audio answer is referenced by its id
+                }
             }
             case TOOL -> {
                 out.put("role", "tool");
@@ -206,6 +210,12 @@ public final class OpenAiWireMapper {
             }
             if (msg.get("refusal") instanceof String r) {
                 m.setRefusal(r);
+            }
+            if (msg.get("audio") instanceof Map<?, ?> a) {
+                m.setAudioOutput(map(a));
+                if (content == null && a.get("transcript") instanceof String t) {
+                    m.setContent(t);
+                }
             }
             String finish = str(choice.get("finish_reason"));
             choices.add(new LlmChoice(i++, m, finish == null ? "stop" : finish));
@@ -288,6 +298,8 @@ public final class OpenAiWireMapper {
         int reasoning = intOf(map(u.get("completion_tokens_details")).get("reasoning_tokens"));
         LlmUsage out = new LlmUsage(p, c, total, cached, 0);
         out.setReasoningTokens(reasoning);
+        out.setAudioPromptTokens(intOf(map(u.get("prompt_tokens_details")).get("audio_tokens")));
+        out.setAudioCompletionTokens(intOf(map(u.get("completion_tokens_details")).get("audio_tokens")));
         return out;
     }
 

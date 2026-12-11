@@ -179,8 +179,50 @@ final class TargetPreparation {
                 base.withProviderAndModel(target.resolvedProvider(), target.resolvedModel()));
         contextWindow.check(routed, target.resolvedProvider(), target.resolvedModel(),
                 router.deployments().maxInputTokensOf(target));
-        return affinityHeader(forwardClientHeaders(fileIds(customTools(allowedToolsChoice(capabilityCheck(routed, target), target), target), target),
-                target), target);
+        return affinityHeader(forwardClientHeaders(fileIds(customTools(allowedToolsChoice(
+                openAiOnlyOptions(capabilityCheck(routed, target), target), target), target), target), target), target);
+    }
+
+    /** OpenAI chat fields that only OpenAI-speaking targets send upstream (LiteLLM get_supported_openai_params). */
+    static final Set<String> OPENAI_ONLY_OPTIONS = Set.of("prediction", "logit_bias", "logprobs", "audio", "modalities",
+            "web_search_options", "service_tier");
+
+    /**
+     * Provider types whose adapters do not send {@link #OPENAI_ONLY_OPTIONS} upstream (Anthropic reads none of the
+     * options but {@code http_headers}; Ollama and Mistral read none at all). The OpenAI-compatible adapters, Gemini
+     * included, forward them through {@code applyPassthrough}.
+     */
+    static final Set<String> OPENAI_ONLY_NOT_FORWARDED_TYPES = Set.of("anthropic", "ollama", "mistral");
+
+    /**
+     * An OpenAI-only option sent to a native target is silently lost, so it is dropped with drop-params, else 400
+     * {@code UNSUPPORTED_PARAMS} (LiteLLM {@code get_supported_openai_params}). Other targets are unchanged.
+     */
+    LlmChatRequest openAiOnlyOptions(LlmChatRequest routed, ProviderResolution target) {
+        var options = routed.getProviderOptions();
+        if (options == null || options.isEmpty()) {
+            return routed;
+        }
+        List<String> present = OPENAI_ONLY_OPTIONS.stream().filter(k -> options.get(k) != null).sorted().toList();
+        if (present.isEmpty()) {
+            return routed;
+        }
+        String type = router.deployments().deploymentOf(target).map(com.llmate.routing.Deployment::providerType)
+                .orElse(target.resolvedProvider());
+        if (type == null || !OPENAI_ONLY_NOT_FORWARDED_TYPES.contains(type.toLowerCase(java.util.Locale.ROOT))) {
+            return routed;
+        }
+        if (dropsParams(target)) {
+            log.debug("drop-params on {}: dropping {}", target.describe(), present);
+            var kept = new java.util.HashMap<>(options);
+            present.forEach(kept::remove);
+            routed.setProviderOptions(kept);
+            return routed;
+        }
+        throw new com.llmate.exception.LlmProviderException(target.resolvedProvider(),
+                "HTTP 400: " + String.join(", ", present) + " are only sent to OpenAI-speaking deployments, got " + type
+                        + ". Remove these parameters, or set drop-params to drop them.",
+                400, com.llmate.exception.LlmFailureKind.UNSUPPORTED_PARAMS, null, null);
     }
 
     /** Provider types that send OpenAI {@code custom} (freeform) tools as received: the wire adapters. */

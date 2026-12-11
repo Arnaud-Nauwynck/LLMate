@@ -44,6 +44,14 @@ public class LlmMessage {
      * {@code id}, {@code data} (base64), {@code expires_at}, {@code transcript}; null when none.
      */
     private Map<String, Object> audioOutput;
+    /** Assistant message only: OpenAI {@code message.annotations} (e.g. {@code url_citation} of web search); null when none. */
+    private List<Map<String, Object>> annotations;
+
+    public LlmMessage(MessageRole role, String content, List<LlmToolCall> toolCalls, String toolCallId, List<String> images,
+                      List<String> audio, List<String> video, String refusal, List<Map<String, Object>> files,
+                      List<String> imageDetails, String name, Map<String, Object> audioOutput) {
+        this(role, content, toolCalls, toolCallId, images, audio, video, refusal, files, imageDetails, name, audioOutput, null);
+    }
 
     public LlmMessage(MessageRole role, String content, List<LlmToolCall> toolCalls, String toolCallId, List<String> images,
                       List<String> audio, List<String> video, String refusal, List<Map<String, Object>> files,

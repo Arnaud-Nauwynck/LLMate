@@ -132,6 +132,13 @@ public class ChatMessageDto {
         if (toolCalls != null && !toolCalls.isEmpty()) {
             calls = new ArrayList<>();
             for (Map<String, Object> c : toolCalls) {
+                if (LlmToolCall.TYPE_CUSTOM.equals(c.get("type"))) {
+                    Map<?, ?> custom = c.get("custom") instanceof Map<?, ?> m ? m : Map.of();
+                    Object input = custom.get("input");
+                    calls.add(new LlmToolCall(str(c.get("id")), str(custom.get("name")), input == null ? "" : input.toString(),
+                            LlmToolCall.TYPE_CUSTOM));
+                    continue;
+                }
                 Object f = c.get("function");
                 Map<?, ?> fn = f instanceof Map<?, ?> m ? m : Map.of();
                 Object args = fn.get("arguments");
@@ -151,13 +158,21 @@ public class ChatMessageDto {
         if (m.hasToolCalls()) {
             d.toolCalls = new ArrayList<>();
             for (LlmToolCall c : m.getToolCalls()) {
-                Map<String, Object> fn = new LinkedHashMap<>();
-                fn.put("name", c.name());
-                fn.put("arguments", c.arguments());
                 Map<String, Object> call = new LinkedHashMap<>();
                 call.put("id", c.id());
-                call.put("type", "function");
-                call.put("function", fn);
+                if (c.isCustom()) {
+                    Map<String, Object> custom = new LinkedHashMap<>();
+                    custom.put("name", c.name());
+                    custom.put("input", c.arguments());
+                    call.put("type", LlmToolCall.TYPE_CUSTOM);
+                    call.put("custom", custom);
+                } else {
+                    Map<String, Object> fn = new LinkedHashMap<>();
+                    fn.put("name", c.name());
+                    fn.put("arguments", c.arguments());
+                    call.put("type", LlmToolCall.TYPE_FUNCTION);
+                    call.put("function", fn);
+                }
                 d.toolCalls.add(call);
             }
         }

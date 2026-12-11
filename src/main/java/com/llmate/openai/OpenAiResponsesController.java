@@ -868,12 +868,42 @@ public class OpenAiResponsesController {
     private static List<Map<String, Object>> outputOf(LlmChatResponse r, Set<String> custom) {
         String text = "";
         List<LlmToolCall> calls = List.of();
+        List<Map<String, Object>> annotations = null;
         if (r.getChoices() != null && !r.getChoices().isEmpty() && r.getChoices().get(0).getMessage() != null) {
             LlmMessage m = r.getChoices().get(0).getMessage();
             text = m.getContent() == null ? "" : m.getContent();
             calls = m.hasToolCalls() ? m.getToolCalls() : List.of();
+            annotations = m.getAnnotations();
         }
-        return items(text, calls, custom);
+        List<Map<String, Object>> out = items(text, calls, custom);
+        if (annotations != null && !out.isEmpty() && "message".equals(out.get(0).get("type"))) {
+            @SuppressWarnings("unchecked")
+            List<Map<String, Object>> content = (List<Map<String, Object>>) out.get(0).get("content");
+            if (!content.isEmpty()) {
+                content.get(0).put("annotations", outputAnnotations(annotations));
+            }
+        }
+        return out;
+    }
+
+    /**
+     * Chat {@code url_citation} annotations as Responses {@code output_text} annotations (LiteLLM
+     * {@code transform_chat_completion_annotations_to_response_output_annotations}); other types are skipped.
+     */
+    static List<Map<String, Object>> outputAnnotations(List<Map<String, Object>> annotations) {
+        List<Map<String, Object>> out = new ArrayList<>();
+        for (Map<String, Object> a : annotations) {
+            if ("url_citation".equals(a.get("type")) && a.get("url_citation") instanceof Map<?, ?> u) {
+                Map<String, Object> o = new LinkedHashMap<>();
+                o.put("type", "url_citation");
+                o.put("start_index", u.get("start_index"));
+                o.put("end_index", u.get("end_index"));
+                o.put("url", u.get("url"));
+                o.put("title", u.get("title"));
+                out.add(o);
+            }
+        }
+        return out;
     }
 
     private static List<Map<String, Object>> items(String text, List<LlmToolCall> calls, Set<String> custom) {

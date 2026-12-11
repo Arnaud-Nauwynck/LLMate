@@ -171,14 +171,22 @@ public class OpenAiController {
                 sawTools[0] = true;
                 List<Map<String, Object>> tcs = new ArrayList<>();
                 for (LlmToolCall t : c.getToolCalls()) {
-                    Map<String, Object> fn = new LinkedHashMap<>();
-                    fn.put("name", t.name());
-                    fn.put("arguments", t.arguments());
                     Map<String, Object> tc = new LinkedHashMap<>();
                     tc.put("index", toolIndex[0]++);
                     tc.put("id", t.id());
-                    tc.put("type", "function");
-                    tc.put("function", fn);
+                    if (t.isCustom()) {
+                        Map<String, Object> custom = new LinkedHashMap<>();
+                        custom.put("name", t.name());
+                        custom.put("input", t.arguments());
+                        tc.put("type", LlmToolCall.TYPE_CUSTOM);
+                        tc.put("custom", custom);
+                    } else {
+                        Map<String, Object> fn = new LinkedHashMap<>();
+                        fn.put("name", t.name());
+                        fn.put("arguments", t.arguments());
+                        tc.put("type", LlmToolCall.TYPE_FUNCTION);
+                        tc.put("function", fn);
+                    }
                     tcs.add(tc);
                 }
                 delta.put("tool_calls", tcs);
@@ -250,6 +258,9 @@ public class OpenAiController {
                 String content = c.getMessage() == null ? null : c.getMessage().getContent();
                 msg.put("content", calls && (content == null || content.isEmpty()) ? null : content);
                 msg.put("refusal", c.getMessage() == null ? null : c.getMessage().getRefusal());
+                if (c.getMessage() != null && c.getMessage().getAnnotations() != null) {
+                    msg.put("annotations", c.getMessage().getAnnotations());
+                }
                 if (c.getMessage() != null && c.getMessage().getAudioOutput() != null) {
                     msg.put("content", null);
                     msg.put("audio", c.getMessage().getAudioOutput());

@@ -138,8 +138,13 @@ public final class OpenAiWireMapper {
                 if (calls) {
                     List<Object> tc = new ArrayList<>();
                     for (LlmToolCall c : m.getToolCalls()) {
-                        tc.add(Map.of("id", c.id(), "type", "function",
-                                "function", Map.of("name", c.name(), "arguments", c.arguments() == null ? "{}" : c.arguments())));
+                        if (c.isCustom()) {
+                            tc.add(Map.of("id", c.id(), "type", LlmToolCall.TYPE_CUSTOM,
+                                    "custom", Map.of("name", c.name(), "input", c.arguments() == null ? "" : c.arguments())));
+                        } else {
+                            tc.add(Map.of("id", c.id(), "type", LlmToolCall.TYPE_FUNCTION,
+                                    "function", Map.of("name", c.name(), "arguments", c.arguments() == null ? "{}" : c.arguments())));
+                        }
                     }
                     out.put("tool_calls", tc);
                 }
@@ -210,6 +215,9 @@ public final class OpenAiWireMapper {
             }
             if (msg.get("refusal") instanceof String r) {
                 m.setRefusal(r);
+            }
+            if (msg.get("annotations") instanceof List<?> an && !an.isEmpty()) {
+                m.setAnnotations(an.stream().map(OpenAiWireMapper::map).toList());
             }
             if (msg.get("audio") instanceof Map<?, ?> a) {
                 m.setAudioOutput(map(a));
@@ -307,6 +315,12 @@ public final class OpenAiWireMapper {
         List<LlmToolCall> out = new ArrayList<>();
         for (Object o : raw) {
             Map<String, Object> tc = map(o);
+            if (LlmToolCall.TYPE_CUSTOM.equals(tc.get("type"))) {
+                Map<String, Object> custom = map(tc.get("custom"));
+                out.add(new LlmToolCall(str(tc.get("id")), str(custom.get("name")), str(custom.get("input")),
+                        LlmToolCall.TYPE_CUSTOM));
+                continue;
+            }
             Map<String, Object> fn = map(tc.get("function"));
             out.add(new LlmToolCall(str(tc.get("id")), str(fn.get("name")), str(fn.get("arguments"))));
         }

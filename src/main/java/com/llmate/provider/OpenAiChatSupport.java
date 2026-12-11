@@ -172,6 +172,26 @@ public final class OpenAiChatSupport {
     }
 
     /**
+     * OpenAI {@code message.annotations} of an assistant message: the OpenAI SDK objects Spring AI keeps in the message
+     * metadata, as JSON maps. Null when none (Spring AI puts one empty map when the answer has none).
+     */
+    @SuppressWarnings("unchecked")
+    public static List<java.util.Map<String, Object>> annotations(AssistantMessage out) {
+        if (out == null || out.getMetadata() == null || !(out.getMetadata().get("annotations") instanceof List<?> l)) {
+            return null;
+        }
+        List<java.util.Map<String, Object>> res = new ArrayList<>();
+        for (Object a : l) {
+            java.util.Map<String, Object> m = a instanceof java.util.Map<?, ?> mm ? (java.util.Map<String, Object>) mm
+                    : com.openai.core.ObjectMappers.jsonMapper().convertValue(a, java.util.Map.class);
+            if (m != null && !m.isEmpty()) {
+                res.add(m);
+            }
+        }
+        return res.isEmpty() ? null : res;
+    }
+
+    /**
      * OpenAI {@code message.audio} of a generation: Spring AI puts the clip in the assistant message media (id = audio
      * id), the expiry in the generation metadata ({@code audioExpiresAt}) and the transcript in the text when the
      * message has no text content. Null when the answer has no audio.
@@ -253,6 +273,7 @@ public final class OpenAiChatSupport {
             m.setToolCalls(toolCalls(g.getOutput()));
             m.setRefusal(refusal(g.getOutput()));
             m.setAudioOutput(audioOutput(g));
+            m.setAnnotations(annotations(g.getOutput()));
             String fr = g.getMetadata() == null || g.getMetadata().getFinishReason() == null ? "stop"
                     : g.getMetadata().getFinishReason().toLowerCase(java.util.Locale.ROOT);
             out.add(new com.llmate.model.LlmChoice(i++, m, fr));
@@ -356,6 +377,7 @@ public final class OpenAiChatSupport {
             m.setToolCalls(toolCalls(spring.getResult().getOutput()));
             m.setRefusal(refusal(spring.getResult().getOutput()));
             m.setAudioOutput(audioOutput(spring.getResult()));
+            m.setAnnotations(annotations(spring.getResult().getOutput()));
         }
         return m;
     }

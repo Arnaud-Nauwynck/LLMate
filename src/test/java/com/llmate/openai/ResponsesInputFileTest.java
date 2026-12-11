@@ -30,4 +30,11 @@ class ResponsesInputFileTest {
         assertThatThrownBy(() -> OpenAiResponsesController.partsOf(java.util.List.of(Map.of("type", "input_audio"))))
                 .hasMessageContaining("input_audio.data");
     }
+
+    @Test
+    void inputImageKeepsItsDetail() {
+        assertThat(OpenAiResponsesController.partsOf(java.util.List.of(Map.of("type", "input_image", "image_url", "https://x/a.png",
+                "detail", "low")))).isEqualTo(java.util.List.of(Map.of("type", "image_url", "image_url",
+                        Map.of("url", "https://x/a.png", "detail", "low"))));
+    }
 }

@@ -228,10 +228,16 @@ final class TargetPreparation {
         if (type != null && CUSTOM_TOOL_PROVIDER_TYPES.contains(type.toLowerCase(java.util.Locale.ROOT))) {
             return routed;
         }
+        boolean anthropic = "anthropic".equalsIgnoreCase(type != null ? type : target.resolvedProvider());
+        java.util.function.Predicate<java.util.Map<String, Object>> refused = f -> com.llmate.model.LlmMessage.isFileIdPart(f)
+                && !(anthropic && com.llmate.model.LlmMessage.isDocumentUrlPart(f));
+        if (routed.getMessages().stream().noneMatch(m -> m.hasFiles() && m.getFiles().stream().anyMatch(refused))) {
+            return routed;
+        }
         if (dropsParams(target)) {
             log.debug("drop-params on {}: dropping file_id content parts", target.describe());
             routed.setMessages(routed.getMessages().stream().map(m -> !m.hasFileIds() ? m : m.toBuilder()
-                    .files(m.getFiles().stream().filter(f -> f.get("file_data") != null).toList()).build()).toList());
+                    .files(m.getFiles().stream().filter(refused.negate()).toList()).build()).toList());
             return routed;
         }
         throw new com.llmate.exception.LlmProviderException(target.resolvedProvider(),

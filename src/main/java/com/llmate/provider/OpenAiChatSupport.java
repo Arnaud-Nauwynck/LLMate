@@ -28,6 +28,15 @@ public final class OpenAiChatSupport {
     }
 
     public static List<Message> messages(LlmChatRequest req) {
+        return messages(req, false);
+    }
+
+    /**
+     * As {@link #messages(LlmChatRequest)}; with {@code documentUrls}, a {@code file} part whose {@code file_id} is an
+     * http(s) URL (no {@code format}) becomes PDF media referencing that URL, which Spring AI's Anthropic model sends as
+     * a {@code document} block with a {@code url} source (LiteLLM {@code anthropic_process_openai_file_message}).
+     */
+    public static List<Message> messages(LlmChatRequest req, boolean documentUrls) {
         List<Message> msgs = new ArrayList<>();
         for (LlmMessage m : req.getMessages()) {
             String text = m.getContent() == null ? "" : m.getContent();
@@ -55,7 +64,10 @@ public final class OpenAiChatSupport {
                         }
                         if (m.hasFiles()) {
                             m.getFiles().forEach(f -> {
-                                Media doc = fileMedia(f);
+                                Media doc = documentUrls && LlmMessage.isDocumentUrlPart(f)
+                                        ? Media.builder().mimeType(MimeType.valueOf("application/pdf"))
+                                                .data(URI.create(String.valueOf(f.get("file_id")))).build()
+                                        : fileMedia(f);
                                 if (doc != null) {
                                     parts.add(doc);
                                 }
@@ -145,7 +157,22 @@ public final class OpenAiChatSupport {
         if (o.get("service_tier") instanceof String v) opts.serviceTier(v);
         if (o.get("verbosity") instanceof String v) opts.verbosity(v);
         if (o.get("prompt_cache_key") instanceof String v) opts.promptCacheKey(v);
+        if (o.get("store") instanceof Boolean v) opts.store(v);
+        // fields Spring AI has no option for, sent as extra body (LiteLLM's OpenAI supported params)
+        java.util.Map<String, Object> extra = new java.util.LinkedHashMap<>();
+        for (String k : EXTRA_BODY_OPTIONS) {
+            if (o.get(k) != null) {
+                extra.put(k, o.get(k));
+            }
+        }
+        if (!extra.isEmpty()) {
+            opts.extraBody(extra);
+        }
     }
+
+    /** OpenAI chat fields without a Spring AI option, sent through {@code extraBody}. */
+    static final List<String> EXTRA_BODY_OPTIONS = List.of("prediction", "web_search_options", "safety_identifier",
+            "prompt_cache_retention");
 
     /** All choices of a response (one per generation, with its own tool calls and finish reason). */
     public static List<com.llmate.model.LlmChoice> choices(org.springframework.ai.chat.model.ChatResponse spring) {

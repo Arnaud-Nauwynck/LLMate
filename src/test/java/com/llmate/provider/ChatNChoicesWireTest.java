@@ -51,4 +51,37 @@ class ChatNChoicesWireTest {
             srv.stop(0);
         }
     }
+
+    @Test
+    void openAiFieldsWithoutSpringAiOptionAreSentAsExtraBody() throws Exception {
+        AtomicReference<String> body = new AtomicReference<>();
+        HttpServer srv = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        srv.createContext("/", ex -> {
+            body.set(new String(ex.getRequestBody().readAllBytes(), StandardCharsets.UTF_8));
+            byte[] out = ANSWER.getBytes(StandardCharsets.UTF_8);
+            ex.getResponseHeaders().add("Content-Type", "application/json");
+            ex.sendResponseHeaders(200, out.length);
+            ex.getResponseBody().write(out);
+            ex.close();
+        });
+        srv.start();
+        try {
+            var adapter = new GenericOpenAiCompatibleAdapter(Deployment.builder("d1", "g", "openai-compatible", "m")
+                    .apiKey("k").baseUrl("http://127.0.0.1:" + srv.getAddress().getPort()).build());
+            adapter.chat(LlmChatRequest.builder().model("m").message(LlmMessage.user("hi"))
+                    .providerOptions(Map.of("prediction", Map.of("type", "content", "content", "draft"),
+                            "safety_identifier", "u1", "prompt_cache_retention", "24h", "store", true,
+                            "web_search_options", Map.of("search_context_size", "low"))).build());
+            assertThat(body.get()).contains("\"prediction\":{").contains("\"content\":\"draft\"")
+                    .contains("\"safety_identifier\":\"u1\"").contains("\"prompt_cache_retention\":\"24h\"")
+                    .contains("\"store\":true").contains("\"search_context_size\":\"low\"");
+        } finally {
+            srv.stop(0);
+        }
+
+        var wire = com.llmate.provider.openaiwire.OpenAiWireMapper.chatBody(LlmChatRequest.builder().model("m")
+                .message(LlmMessage.user("hi")).providerOptions(Map.of("prediction", Map.of("type", "content", "content", "d"),
+                        "store", false)).build(), false);
+        assertThat(wire).containsEntry("store", false).containsKey("prediction");
+    }
 }

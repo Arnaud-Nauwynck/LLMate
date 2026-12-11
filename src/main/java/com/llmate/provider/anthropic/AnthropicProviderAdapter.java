@@ -193,7 +193,7 @@ public class AnthropicProviderAdapter implements LlmProviderAdapter {
     // ── Private Helpers ───────────────────────────────────────
 
     private Prompt buildPrompt(LlmChatRequest req) {
-        List<Message> msgs = com.llmate.provider.OpenAiChatSupport.messages(req);
+        List<Message> msgs = com.llmate.provider.OpenAiChatSupport.messages(req, true);
         // Anthropic always requires max_tokens to be explicitly set
         int maxTokens = req.getMaxTokens() != null ? req.getMaxTokens() : 4096;
         AnthropicChatOptions.Builder opts = AnthropicChatOptions.builder()

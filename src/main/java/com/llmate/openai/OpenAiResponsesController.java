@@ -839,7 +839,8 @@ public class OpenAiResponsesController {
             if (("input_text".equals(t) || "output_text".equals(t) || "text".equals(t)) && p.get("text") != null) {
                 out.add(Map.of("type", "text", "text", p.get("text")));
             } else if ("input_image".equals(t) && p.get("image_url") != null) {
-                out.add(Map.of("type", "image_url", "image_url", Map.of("url", p.get("image_url"))));
+                out.add(Map.of("type", "image_url", "image_url", p.get("detail") == null
+                        ? Map.of("url", p.get("image_url")) : Map.of("url", p.get("image_url"), "detail", p.get("detail"))));
             } else if ("input_file".equals(t)) {
                 out.add(Map.of("type", "file", "file", filePart(p)));
             } else if ("input_audio".equals(t)) {

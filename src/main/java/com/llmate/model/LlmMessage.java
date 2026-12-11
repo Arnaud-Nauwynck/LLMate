@@ -32,6 +32,24 @@ public class LlmMessage {
      * ({@code file_data} as a data URL, {@code file_id}, {@code filename}, {@code format}); null when none.
      */
     private List<Map<String, Object>> files;
+    /**
+     * OpenAI {@code image_url.detail} of each entry of {@code images} ({@code auto}, {@code low}, {@code high}; null entries
+     * when a part had none); null when no part had one.
+     */
+    private List<String> imageDetails;
+    /** OpenAI message {@code name} (participant name); null when none. Sent only by the OpenAI wire mapping. */
+    private String name;
+
+    public LlmMessage(MessageRole role, String content, List<LlmToolCall> toolCalls, String toolCallId, List<String> images,
+                      List<String> audio, List<String> video, String refusal, List<Map<String, Object>> files,
+                      List<String> imageDetails) {
+        this(role, content, toolCalls, toolCallId, images, audio, video, refusal, files, imageDetails, null);
+    }
+
+    public LlmMessage(MessageRole role, String content, List<LlmToolCall> toolCalls, String toolCallId, List<String> images,
+                      List<String> audio, List<String> video, String refusal, List<Map<String, Object>> files) {
+        this(role, content, toolCalls, toolCallId, images, audio, video, refusal, files, null);
+    }
 
     public LlmMessage(MessageRole role, String content, List<LlmToolCall> toolCalls, String toolCallId, List<String> images,
                       List<String> audio, List<String> video, String refusal) {
@@ -74,7 +92,25 @@ public class LlmMessage {
 
     /** True when a {@code file} part names an uploaded file ({@code file_id}) without carrying its data. */
     public boolean hasFileIds() {
-        return hasFiles() && files.stream().anyMatch(f -> f.get("file_data") == null && f.get("file_id") != null);
+        return hasFiles() && files.stream().anyMatch(LlmMessage::isFileIdPart);
+    }
+
+    /** True for a {@code file} part that names a file ({@code file_id}) without carrying its data. */
+    public static boolean isFileIdPart(Map<String, Object> f) {
+        return f.get("file_data") == null && f.get("file_id") != null;
+    }
+
+    /**
+     * True for a {@code file} part whose {@code file_id} is an http(s) URL and has no {@code format}: Anthropic receives it as
+     * a {@code document} block with a {@code url} source (LiteLLM {@code anthropic_infer_file_id_content_type}).
+     */
+    public static boolean isDocumentUrlPart(Map<String, Object> f) {
+        return isFileIdPart(f) && f.get("format") == null && String.valueOf(f.get("file_id")).startsWith("http");
+    }
+
+    /** The {@code detail} of image {@code i}, null when it had none. */
+    public String imageDetail(int i) {
+        return imageDetails == null || i >= imageDetails.size() ? null : imageDetails.get(i);
     }
 
     public boolean hasVideo() {

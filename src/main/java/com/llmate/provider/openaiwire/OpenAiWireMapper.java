@@ -34,7 +34,8 @@ public final class OpenAiWireMapper {
 
     /** Fields of {@code providerOptions} copied verbatim into the request body (OpenAI sampling and behaviour fields). */
     static final List<String> PASSTHROUGH_OPTIONS = List.of("frequency_penalty", "presence_penalty", "logit_bias",
-            "logprobs", "top_logprobs", "parallel_tool_calls", "service_tier", "verbosity", "prompt_cache_key", "n");
+            "logprobs", "top_logprobs", "parallel_tool_calls", "service_tier", "verbosity", "prompt_cache_key", "n",
+            "prediction", "web_search_options", "safety_identifier", "prompt_cache_retention", "store");
 
     static final ObjectMapper JSON = new ObjectMapper()
             .configure(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES, false);
@@ -152,8 +153,11 @@ public final class OpenAiWireMapper {
                 if (m.hasImages() || m.hasFiles()) {
                     List<Object> parts = new ArrayList<>();
                     parts.add(Map.of("type", "text", "text", text));
-                    for (String url : m.hasImages() ? m.getImages() : List.<String>of()) {
-                        parts.add(Map.of("type", "image_url", "image_url", Map.of("url", url)));
+                    List<String> images = m.hasImages() ? m.getImages() : List.of();
+                    for (int i = 0; i < images.size(); i++) {
+                        String detail = m.imageDetail(i);
+                        parts.add(Map.of("type", "image_url", "image_url", detail == null
+                                ? Map.of("url", images.get(i)) : Map.of("url", images.get(i), "detail", detail)));
                     }
                     for (Map<String, Object> f : m.hasFiles() ? m.getFiles() : List.<Map<String, Object>>of()) {
                         parts.add(Map.of("type", "file", "file", f));
@@ -163,6 +167,9 @@ public final class OpenAiWireMapper {
                     out.put("content", text);
                 }
             }
+        }
+        if (m.getName() != null && m.getRole() != com.llmate.model.MessageRole.TOOL) {
+            out.put("name", m.getName());
         }
         return out;
     }

@@ -28,6 +28,8 @@ import java.util.Map;
 @JsonInclude(JsonInclude.Include.NON_NULL)
 public class ChatMessageDto {
     private String role;
+    /** OpenAI participant {@code name}; forwarded to OpenAI wire deployments only. */
+    private String name;
     private String content;
     @JsonProperty("tool_calls")
     @JsonAlias("toolCalls")
@@ -47,6 +49,9 @@ public class ChatMessageDto {
     /** {@code file} parts: each part's {@code file} object (not serialised). */
     @JsonIgnore
     private List<Map<String, Object>> files;
+    /** {@code image_url.detail} of each image, parallel to {@code images}; null when no part had one (not serialised). */
+    @JsonIgnore
+    private List<String> imageDetails;
 
     public ChatMessageDto(String role, String content) {
         this.role = role;
@@ -60,6 +65,7 @@ public class ChatMessageDto {
         audio = null;
         video = null;
         files = null;
+        imageDetails = null;
         if (node == null) {
             content = null;
         } else if (node instanceof String str) {
@@ -67,6 +73,8 @@ public class ChatMessageDto {
         } else if (node instanceof List<?> parts) {
             StringBuilder text = new StringBuilder();
             List<String> urls = new ArrayList<>();
+            List<String> details = new ArrayList<>();
+            boolean anyDetail = false;
             List<String> clips = new ArrayList<>();
             List<String> videos = new ArrayList<>();
             List<Map<String, Object>> docs = new ArrayList<>();
@@ -80,6 +88,9 @@ public class ChatMessageDto {
                     Object url = u instanceof Map<?, ?> um ? um.get("url") : u;
                     if (url != null) {
                         urls.add(url.toString());
+                        Object detail = u instanceof Map<?, ?> um ? um.get("detail") : null;
+                        details.add(detail == null ? null : detail.toString());
+                        anyDetail |= detail != null;
                     }
                 } else if ("video_url".equals(type)) {
                     Object u = part.get("video_url");
@@ -101,6 +112,7 @@ public class ChatMessageDto {
             }
             content = text.toString();
             images = urls.isEmpty() ? null : urls;
+            imageDetails = anyDetail ? details : null;
             audio = clips.isEmpty() ? null : clips;
             video = videos.isEmpty() ? null : videos;
             files = docs.isEmpty() ? null : docs;
@@ -126,7 +138,8 @@ public class ChatMessageDto {
                 calls.add(new LlmToolCall(str(c.get("id")), str(fn.get("name")), args == null ? "{}" : args.toString()));
             }
         }
-        return new LlmMessage(r, content != null ? content : "", calls, toolCallId, images, audio, video, null, files);
+        return new LlmMessage(r, content != null ? content : "", calls, toolCallId, images, audio, video, null, files,
+                imageDetails, name == null || name.isBlank() ? null : name);
     }
 
     private static String str(Object o) {
@@ -149,6 +162,7 @@ public class ChatMessageDto {
             }
         }
         d.toolCallId = m.getToolCallId();
+        d.name = m.getName();
         return d;
     }
 }

@@ -260,6 +260,24 @@ class OpenAiResponsesControllerTest {
         assertThat(events.get(events.size() - 1).data()).contains("\"input\":\"diff\"");
     }
 
+    @Test
+    void signedReasoningAnswerIsReplayedAsThinkingBlockOnPreviousResponseId() throws Exception {
+        // LLMate_work-g0c.2: the stored turn of a signed reasoning answer keeps its thinking block for the next turn
+        var thinking = List.<Map<String, Object>>of(Map.of("type", "thinking", "thinking", "Add six and seven.",
+                "signature", "sig-9"));
+        var f = RouterTestSupportAccess.scriptedThinkingThenText("a", "13", thinking, "15");
+        MockMvc m = mvc(f);
+        String first = call(m, "{\"model\":\"a/m\",\"input\":\"6+7?\"}");
+        String id = com.jayway.jsonpath.JsonPath.read(first, "$.id");
+        assertThat(first).contains("\"type\":\"reasoning\"").contains("\"encrypted_content\":\"sig-9\"");
+
+        call(m, "{\"model\":\"a/m\",\"previous_response_id\":\"" + id + "\",\"input\":\"and 2?\"}");
+        var assistant = f.lastRequest().getMessages().stream()
+                .filter(x -> x.getRole() == MessageRole.ASSISTANT).findFirst().orElseThrow();
+        assertThat(assistant.getContent()).isEqualTo("13");
+        assertThat(assistant.getThinkingBlocks()).containsExactlyElementsOf(thinking);
+    }
+
     private String call(MockMvc m, String json) throws Exception {
         var started = m.perform(post("/v1/responses").contentType(MediaType.APPLICATION_JSON).content(json))
                 .andExpect(request().asyncStarted()).andReturn();

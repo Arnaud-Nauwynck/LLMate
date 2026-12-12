@@ -37,6 +37,13 @@ public class ChatMessageDto {
     @JsonProperty("tool_call_id")
     @JsonAlias("toolCallId")
     private String toolCallId;
+    /**
+     * Assistant history: the Anthropic thinking blocks of the turn ({@code {type:thinking, thinking, signature}} or
+     * {@code {type:redacted_thinking, data}}), as LiteLLM names them; replayed to Anthropic only.
+     */
+    @JsonProperty("thinking_blocks")
+    @JsonAlias("thinkingBlocks")
+    private List<Map<String, Object>> thinkingBlocks;
     /** Image URLs extracted from {@code content} parts (not serialised). */
     @JsonIgnore
     private List<String> images;
@@ -145,8 +152,12 @@ public class ChatMessageDto {
                 calls.add(new LlmToolCall(str(c.get("id")), str(fn.get("name")), args == null ? "{}" : args.toString()));
             }
         }
-        return new LlmMessage(r, content != null ? content : "", calls, toolCallId, images, audio, video, null, files,
+        LlmMessage m = new LlmMessage(r, content != null ? content : "", calls, toolCallId, images, audio, video, null, files,
                 imageDetails, name == null || name.isBlank() ? null : name);
+        if (r == MessageRole.ASSISTANT && thinkingBlocks != null && !thinkingBlocks.isEmpty()) {
+            m.setThinkingBlocks(thinkingBlocks);
+        }
+        return m;
     }
 
     private static String str(Object o) {

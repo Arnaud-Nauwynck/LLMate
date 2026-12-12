@@ -167,6 +167,9 @@ public class OpenAiController {
             if (c.getDeltaContent() != null && !c.getDeltaContent().isEmpty()) {
                 delta.put("content", c.getDeltaContent());
             }
+            if (c.getReasoningDelta() != null && !c.getReasoningDelta().isEmpty()) {
+                delta.put("reasoning_content", c.getReasoningDelta());
+            }
             if (c.getToolCalls() != null && !c.getToolCalls().isEmpty()) {
                 sawTools[0] = true;
                 List<Map<String, Object>> tcs = new ArrayList<>();
@@ -258,6 +261,13 @@ public class OpenAiController {
                 String content = c.getMessage() == null ? null : c.getMessage().getContent();
                 msg.put("content", calls && (content == null || content.isEmpty()) ? null : content);
                 msg.put("refusal", c.getMessage() == null ? null : c.getMessage().getRefusal());
+                String reasoning = c.getMessage() == null ? null : c.getMessage().getReasoningContent();
+                if (reasoning != null && !reasoning.isEmpty()) {
+                    msg.put("reasoning_content", reasoning);
+                }
+                if (c.getMessage() != null && c.getMessage().hasThinkingBlocks()) {
+                    msg.put("thinking_blocks", c.getMessage().getThinkingBlocks());
+                }
                 if (c.getMessage() != null && c.getMessage().getAnnotations() != null) {
                     msg.put("annotations", c.getMessage().getAnnotations());
                 }

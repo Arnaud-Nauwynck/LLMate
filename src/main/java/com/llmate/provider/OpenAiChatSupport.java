@@ -1,5 +1,9 @@
 package com.llmate.provider;
 
+import static org.springframework.ai.anthropic.AnthropicChatModel.ANTHROPIC_PROVIDER;
+import static org.springframework.ai.anthropic.AnthropicChatModel.PAYLOAD_REDACTED_THINKING;
+import static org.springframework.ai.anthropic.AnthropicChatModel.PAYLOAD_SIGNATURE;
+
 import com.llmate.model.LlmChatRequest;
 import com.llmate.model.LlmMessage;
 import com.llmate.model.LlmToolCall;
@@ -8,6 +12,8 @@ import org.springframework.ai.chat.messages.Message;
 import org.springframework.ai.chat.messages.SystemMessage;
 import org.springframework.ai.chat.messages.ToolResponseMessage;
 import org.springframework.ai.chat.messages.UserMessage;
+import org.springframework.ai.chat.messages.part.OpaquePayload;
+import org.springframework.ai.chat.messages.part.ReasoningPart;
 import org.springframework.ai.content.Media;
 import org.springframework.ai.openai.OpenAiChatOptions;
 import org.springframework.ai.tool.ToolCallback;
@@ -32,9 +38,10 @@ public final class OpenAiChatSupport {
     }
 
     /**
-     * As {@link #messages(LlmChatRequest)}; with {@code documentUrls}, a {@code file} part whose {@code file_id} is an
-     * http(s) URL (no {@code format}) becomes PDF media referencing that URL, which Spring AI's Anthropic model sends as
-     * a {@code document} block with a {@code url} source (LiteLLM {@code anthropic_process_openai_file_message}).
+     * As {@link #messages(LlmChatRequest)}; with {@code documentUrls} (the Anthropic wire mapping), a {@code file} part whose
+     * {@code file_id} is an http(s) URL (no {@code format}) becomes PDF media referencing that URL, which Spring AI's Anthropic
+     * model sends as a {@code document} block with a {@code url} source (LiteLLM {@code anthropic_process_openai_file_message}),
+     * and an assistant message's {@link LlmMessage#getThinkingBlocks() thinking blocks} are replayed before its text and tool calls.
      */
     public static List<Message> messages(LlmChatRequest req, boolean documentUrls) {
         List<Message> msgs = new ArrayList<>();
@@ -43,7 +50,9 @@ public final class OpenAiChatSupport {
             switch (m.getRole()) {
                 case SYSTEM -> msgs.add(new SystemMessage(text));
                 case ASSISTANT -> {
-                    if (m.hasToolCalls()) {
+                    if (documentUrls && m.hasThinkingBlocks()) {
+                        msgs.add(anthropicAssistant(m, text));
+                    } else if (m.hasToolCalls()) {
                         msgs.add(AssistantMessage.builder().content(text).toolCalls(m.getToolCalls().stream()
                                 .map(c -> new AssistantMessage.ToolCall(c.id(), "function", c.name(), c.arguments()))
                                 .toList()).build());
@@ -274,6 +283,7 @@ public final class OpenAiChatSupport {
             m.setRefusal(refusal(g.getOutput()));
             m.setAudioOutput(audioOutput(g));
             m.setAnnotations(annotations(g.getOutput()));
+            m.setReasoningContent(reasoningText(g.getOutput()));
             String fr = g.getMetadata() == null || g.getMetadata().getFinishReason() == null ? "stop"
                     : g.getMetadata().getFinishReason().toLowerCase(java.util.Locale.ROOT);
             out.add(new com.llmate.model.LlmChoice(i++, m, fr));
@@ -359,6 +369,34 @@ public final class OpenAiChatSupport {
         return callbacks;
     }
 
+    /**
+     * Assistant turn for the Anthropic wire, with its thinking blocks as {@link ReasoningPart}s carrying the signature (or the
+     * redacted data) in an Anthropic {@link OpaquePayload}, so Spring AI rebuilds the thinking block. Parts keep the order
+     * thinking, text, tool calls, which Anthropic requires.
+     */
+    private static Message anthropicAssistant(LlmMessage m, String text) {
+        AssistantMessage.Builder<?> b = AssistantMessage.builder();
+        for (Map<String, Object> block : m.getThinkingBlocks()) {
+            if ("redacted_thinking".equals(block.get("type"))) {
+                b.part(new ReasoningPart(null, null,
+                        new OpaquePayload(ANTHROPIC_PROVIDER, PAYLOAD_REDACTED_THINKING, String.valueOf(block.get("data"))),
+                        Map.of()));
+            } else {
+                String thinking = block.get("thinking") == null ? "" : String.valueOf(block.get("thinking"));
+                b.part(new ReasoningPart(thinking, null,
+                        new OpaquePayload(ANTHROPIC_PROVIDER, PAYLOAD_SIGNATURE, String.valueOf(block.get("signature"))),
+                        Map.of()));
+            }
+        }
+        b.content(text);
+        if (m.hasToolCalls()) {
+            b.toolCalls(m.getToolCalls().stream()
+                    .map(c -> new AssistantMessage.ToolCall(c.id(), "function", c.name(), c.arguments()))
+                    .toList());
+        }
+        return b.build();
+    }
+
     public static List<LlmToolCall> toolCalls(AssistantMessage out) {
         if (out == null || !out.hasToolCalls()) {
             return null;
@@ -378,8 +416,53 @@ public final class OpenAiChatSupport {
             m.setRefusal(refusal(spring.getResult().getOutput()));
             m.setAudioOutput(audioOutput(spring.getResult()));
             m.setAnnotations(annotations(spring.getResult().getOutput()));
+            m.setReasoningContent(reasoningText(spring.getResult().getOutput()));
+            m.setThinkingBlocks(thinkingBlocks(spring.getResult().getOutput()));
         }
         return m;
+    }
+
+    /**
+     * The Anthropic thinking blocks of a Spring AI assistant message, as the wire returns them ({@code {type:thinking,
+     * thinking, signature}} or {@code {type:redacted_thinking, data}}), so a client can echo them back on the next turn. Only
+     * parts carrying an Anthropic payload count (the inverse of {@link #anthropicAssistant}); null when there are none.
+     */
+    public static List<Map<String, Object>> thinkingBlocks(AssistantMessage out) {
+        if (out == null || out.getReasoning() == null) {
+            return null;
+        }
+        List<Map<String, Object>> blocks = new ArrayList<>();
+        for (ReasoningPart p : out.getReasoning()) {
+            OpaquePayload payload = p.payload();
+            if (payload == null || !ANTHROPIC_PROVIDER.equals(payload.provider())) {
+                continue;
+            }
+            if (PAYLOAD_REDACTED_THINKING.equals(payload.kind())) {
+                blocks.add(Map.of("type", "redacted_thinking", "data", String.valueOf(payload.data())));
+            } else if (PAYLOAD_SIGNATURE.equals(payload.kind())) {
+                Map<String, Object> block = new java.util.LinkedHashMap<>();
+                block.put("type", "thinking");
+                block.put("thinking", p.text() == null ? "" : p.text());
+                block.put("signature", String.valueOf(payload.data()));
+                blocks.add(block);
+            }
+        }
+        return blocks.isEmpty() ? null : blocks;
+    }
+
+    /**
+     * The reasoning / thinking text of a Spring AI assistant message (its {@code ReasoningPart}s joined in order: OpenAI
+     * {@code reasoning_content}, Anthropic {@code thinking} blocks); null when the model returned none.
+     */
+    public static String reasoningText(AssistantMessage out) {
+        if (out == null || out.getReasoning() == null) {
+            return null;
+        }
+        String text = out.getReasoning().stream()
+                .map(p -> p.text() == null ? "" : p.text())
+                .filter(t -> !t.isEmpty())
+                .collect(java.util.stream.Collectors.joining());
+        return text.isEmpty() ? null : text;
     }
 
     /**

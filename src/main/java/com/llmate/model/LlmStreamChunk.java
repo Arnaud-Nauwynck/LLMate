@@ -24,11 +24,19 @@ public class LlmStreamChunk {
     private String finishReason;
     /** The raw {@code data:} JSON of the upstream frame, set by a wire deployment for a request carrying a wire body; null otherwise. */
     private String wireData;
+    /** Reasoning / thinking text carried by this chunk (null = none); the answer text stays in {@code deltaContent}. */
+    private String reasoningDelta;
+
+    public LlmStreamChunk(String id, String provider, String model, String deltaContent, boolean finished,
+                          LlmUsage usage, Map<String, Object> providerOptions, java.util.List<LlmToolCall> toolCalls,
+                          String finishReason, String wireData) {
+        this(id, provider, model, deltaContent, finished, usage, providerOptions, toolCalls, finishReason, wireData, null);
+    }
 
     public LlmStreamChunk(String id, String provider, String model, String deltaContent, boolean finished,
                           LlmUsage usage, Map<String, Object> providerOptions, java.util.List<LlmToolCall> toolCalls,
                           String finishReason) {
-        this(id, provider, model, deltaContent, finished, usage, providerOptions, toolCalls, finishReason, null);
+        this(id, provider, model, deltaContent, finished, usage, providerOptions, toolCalls, finishReason, null, null);
     }
 
     public LlmStreamChunk(String id, String provider, String model, String deltaContent, boolean finished,

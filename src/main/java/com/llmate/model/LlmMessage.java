@@ -46,6 +46,23 @@ public class LlmMessage {
     private Map<String, Object> audioOutput;
     /** Assistant message only: OpenAI {@code message.annotations} (e.g. {@code url_citation} of web search); null when none. */
     private List<Map<String, Object>> annotations;
+    /**
+     * Assistant message only: the model's reasoning / thinking text (OpenAI-compatible {@code reasoning_content}, Anthropic
+     * {@code thinking} blocks, Gemini thoughts); null when the model returned none.
+     */
+    private String reasoningContent;
+    /**
+     * Assistant message only: the Anthropic thinking blocks of the turn, replayed to Anthropic before the tool calls:
+     * {@code {type:thinking, thinking, signature}} or {@code {type:redacted_thinking, data}}; null when none.
+     */
+    private List<Map<String, Object>> thinkingBlocks;
+
+    public LlmMessage(MessageRole role, String content, List<LlmToolCall> toolCalls, String toolCallId, List<String> images,
+                      List<String> audio, List<String> video, String refusal, List<Map<String, Object>> files,
+                      List<String> imageDetails, String name, Map<String, Object> audioOutput, List<Map<String, Object>> annotations) {
+        this(role, content, toolCalls, toolCallId, images, audio, video, refusal, files, imageDetails, name, audioOutput,
+                annotations, null, null);
+    }
 
     public LlmMessage(MessageRole role, String content, List<LlmToolCall> toolCalls, String toolCallId, List<String> images,
                       List<String> audio, List<String> video, String refusal, List<Map<String, Object>> files,
@@ -103,6 +120,10 @@ public class LlmMessage {
 
     public boolean hasAudio() {
         return audio != null && !audio.isEmpty();
+    }
+
+    public boolean hasThinkingBlocks() {
+        return thinkingBlocks != null && !thinkingBlocks.isEmpty();
     }
 
     public boolean hasFiles() {

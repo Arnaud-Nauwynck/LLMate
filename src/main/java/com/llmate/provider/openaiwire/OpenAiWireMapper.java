@@ -216,6 +216,9 @@ public final class OpenAiWireMapper {
             if (msg.get("refusal") instanceof String r) {
                 m.setRefusal(r);
             }
+            if (msg.get("reasoning_content") instanceof String rc && !rc.isEmpty()) {
+                m.setReasoningContent(rc);
+            }
             if (msg.get("annotations") instanceof List<?> an && !an.isEmpty()) {
                 m.setAnnotations(an.stream().map(OpenAiWireMapper::map).toList());
             }
@@ -251,6 +254,7 @@ public final class OpenAiWireMapper {
                 .finishReason(finish == null ? null : finish.toLowerCase(java.util.Locale.ROOT))
                 .usage(usage)
                 .toolCalls(toolCalls(list(delta.get("tool_calls"))))
+                .reasoningDelta(delta.get("reasoning_content") instanceof String rc && !rc.isEmpty() ? rc : null)
                 .build();
     }
 

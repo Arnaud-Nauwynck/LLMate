@@ -95,6 +95,17 @@ public final class RouterTestSupportAccess {
         return of(new RouterTestSupport.FakeAdapter(id).thenFail(e));
     }
 
+    /** One answer carrying the given thinking blocks (e.g. signed Anthropic ones), then a plain text answer. */
+    public static Fixture scriptedThinkingThenText(String id, String text,
+            List<java.util.Map<String, Object>> thinkingBlocks, String next) {
+        var msg = new com.llmate.model.LlmMessage(com.llmate.model.MessageRole.ASSISTANT, text, null, null, null);
+        msg.setThinkingBlocks(thinkingBlocks);
+        var a = new RouterTestSupport.FakeAdapter(id).then(() -> new com.llmate.model.LlmChatResponse("id", id, "m",
+                List.of(new com.llmate.model.LlmChoice(0, msg, "stop")), com.llmate.model.LlmUsage.of(1, 1),
+                java.time.Instant.now())).thenOk(next);
+        return of(a);
+    }
+
     private static Fixture of(RouterTestSupport.FakeAdapter a) {
         var rig = new RouterTestSupport.Rig().build(a);
         return new Fixture(rig.gateway, rig.registry, rig.props, rig.router, a);

@@ -185,6 +185,8 @@ public class AnthropicProviderAdapter implements LlmProviderAdapter {
                             .usage(com.llmate.provider.StreamUsage.of(chunk))
                   .toolCalls(chunk.getResult() == null ? null
                           : com.llmate.provider.OpenAiChatSupport.toolCalls(chunk.getResult().getOutput()))
+                            .reasoningDelta(chunk.getResult() == null ? null
+                                    : com.llmate.provider.OpenAiChatSupport.reasoningText(chunk.getResult().getOutput()))
                             .build();
                 })
                 .onErrorMap(this::mapException);

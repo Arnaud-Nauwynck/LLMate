@@ -636,12 +636,18 @@ public class OpenAiResponsesController {
         return out;
     }
 
-    /** The assistant chat message equivalent to the output items. */
-    private static Map<String, Object> answerOf(List<Map<String, Object>> output) {
+    /**
+     * The assistant chat message equivalent to the output items. Signed reasoning items (see {@link #thinkingItems}) become
+     * its {@code thinking_blocks}, so the stored turn replays the thinking block to Anthropic.
+     */
+    static Map<String, Object> answerOf(List<Map<String, Object>> output) {
         StringBuilder text = new StringBuilder();
         List<LlmToolCall> calls = new ArrayList<>();
+        List<Map<String, Object>> thinking = new ArrayList<>();
         for (Map<String, Object> it : output) {
-            if ("message".equals(it.get("type")) && it.get("content") instanceof List<?> parts) {
+            if ("reasoning".equals(it.get("type")) && it.get("encrypted_content") instanceof String sig && !sig.isEmpty()) {
+                thinking.add(Map.of("type", "thinking", "thinking", summaryText(it), "signature", sig));
+            } else if ("message".equals(it.get("type")) && it.get("content") instanceof List<?> parts) {
                 for (Object p : parts) {
                     if (p instanceof Map<?, ?> pm && pm.get("text") != null) {
                         text.append(pm.get("text"));
@@ -653,7 +659,31 @@ public class OpenAiResponsesController {
                 calls.add(new LlmToolCall((String) it.get("call_id"), (String) it.get("name"), wrapCustomInput(it.get("input"))));
             }
         }
-        return assistantMessage(text.toString(), calls);
+        Map<String, Object> m = assistantMessage(text.toString(), calls);
+        if (!thinking.isEmpty()) {
+            m.put("thinking_blocks", thinking);
+        }
+        return m;
+    }
+
+    /**
+     * Signed Anthropic thinking blocks as {@code reasoning} output items: the thinking text as the summary and the signature
+     * as {@code encrypted_content}, which the input side replays as a thinking block (LiteLLM's convention). Null-safe.
+     */
+    static List<Map<String, Object>> thinkingItems(List<Map<String, Object>> blocks) {
+        List<Map<String, Object>> out = new ArrayList<>();
+        if (blocks == null) {
+            return out;
+        }
+        for (Map<String, Object> b : blocks) {
+            if ("thinking".equals(b.get("type")) && b.get("signature") instanceof String sig && !sig.isEmpty()) {
+                Map<String, Object> item = reasoningItem(newId("rs_"), b.get("thinking") == null ? "" : b.get("thinking").toString(),
+                        "completed");
+                item.put("encrypted_content", sig);
+                out.add(item);
+            }
+        }
+        return out;
     }
 
     private static Map<String, Object> assistantMessage(String text, List<LlmToolCall> calls) {
@@ -885,7 +915,12 @@ public class OpenAiResponsesController {
         switch (type) {
             case "message" -> {
                 String role = String.valueOf(item.getOrDefault("role", "user"));
-                messages.add(msg(role, partsOf(item.get("content"))));
+                Map<String, Object> last = messages.isEmpty() ? null : messages.get(messages.size() - 1);
+                if ("assistant".equals(role) && pendingThinking(last)) {
+                    last.put("content", partsOf(item.get("content")));
+                } else {
+                    messages.add(msg(role, partsOf(item.get("content"))));
+                }
             }
             case "function_call", "custom_tool_call" -> {
                 Map<String, Object> fn = new LinkedHashMap<>();
@@ -899,6 +934,8 @@ public class OpenAiResponsesController {
                 Map<String, Object> last = messages.isEmpty() ? null : messages.get(messages.size() - 1);
                 if (last != null && "assistant".equals(last.get("role")) && last.get("tool_calls") instanceof List<?> l) {
                     ((List<Object>) l).add(call);
+                } else if (pendingThinking(last)) {
+                    last.put("tool_calls", new ArrayList<>(List.of(call)));
                 } else {
                     Map<String, Object> m = msg("assistant", "");
                     m.put("tool_calls", new ArrayList<>(List.of(call)));
@@ -910,12 +947,31 @@ public class OpenAiResponsesController {
                 m.put("tool_call_id", item.get("call_id"));
                 messages.add(m);
             }
-            case "reasoning", "item_reference" -> {
-                // encrypted / referenced items carry nothing a chat provider can use
+            case "reasoning" -> {
+                // as LiteLLM: a signed reasoning item (encrypted_content = the thinking signature) replays as a thinking block
+                // of an assistant turn; an unsigned one is dropped, since Anthropic rejects unsigned thinking blocks
+                if (item.get("encrypted_content") instanceof String sig && !sig.isEmpty()) {
+                    Map<String, Object> block = new LinkedHashMap<>();
+                    block.put("type", "thinking");
+                    block.put("thinking", summaryText(item));
+                    block.put("signature", sig);
+                    Map<String, Object> m = msg("assistant", "");
+                    m.put("thinking_blocks", new ArrayList<>(List.of(block)));
+                    messages.add(m);
+                }
+            }
+            case "item_reference" -> {
+                // referenced items carry nothing a chat provider can use
             }
             default -> throw new OpenAiController.OpenAiBadRequest("input item type '" + type + "' is not supported",
                     "input", "unsupported_parameter");
         }
+    }
+
+    /** An assistant message holding only thinking blocks, still open to the text or tool calls of the same turn. */
+    private static boolean pendingThinking(Map<String, Object> last) {
+        return last != null && "assistant".equals(last.get("role")) && last.get("thinking_blocks") instanceof List<?>
+                && !last.containsKey("tool_calls") && "".equals(last.get("content"));
     }
 
     /**
@@ -995,13 +1051,17 @@ public class OpenAiResponsesController {
     }
 
     /** Output items of a blocking answer, plus the {@code incomplete} marker when the answer was cut by length. */
-    private static List<Map<String, Object>> outputOf(LlmChatResponse r, Set<String> custom) {
+    static List<Map<String, Object>> outputOf(LlmChatResponse r, Set<String> custom) {
         String text = "";
         List<LlmToolCall> calls = List.of();
         List<Map<String, Object>> annotations = null;
+        String reasoning = null;
+        List<Map<String, Object>> thinkingBlocks = null;
         if (r.getChoices() != null && !r.getChoices().isEmpty() && r.getChoices().get(0).getMessage() != null) {
             LlmMessage m = r.getChoices().get(0).getMessage();
             text = m.getContent() == null ? "" : m.getContent();
+            reasoning = m.getReasoningContent();
+            thinkingBlocks = m.getThinkingBlocks();
             calls = m.hasToolCalls() ? m.getToolCalls() : List.of();
             annotations = m.getAnnotations();
         }
@@ -1012,6 +1072,12 @@ public class OpenAiResponsesController {
             if (!content.isEmpty()) {
                 content.get(0).put("annotations", outputAnnotations(annotations));
             }
+        }
+        List<Map<String, Object>> signed = thinkingItems(thinkingBlocks);
+        if (!signed.isEmpty()) {
+            out.addAll(0, signed); // the signed thinking blocks carry the same text as reasoning, so they replace it
+        } else if (reasoning != null && !reasoning.isEmpty()) {
+            out.add(0, reasoningItem(newId("rs_"), reasoning, "completed"));
         }
         return out;
     }
@@ -1241,6 +1307,18 @@ public class OpenAiResponsesController {
                         ci++;
                     }
                 }
+                case "reasoning" -> {
+                    pending.put("status", "in_progress");
+                    pending.put("summary", List.of());
+                    String text = summaryText(item);
+                    out.add(ev(seq, "response.output_item.added", fields("output_index", idx, "item", pending)));
+                    out.add(ev(seq, "response.reasoning_summary_part.added", fields("item_id", id, "output_index", idx, "summary_index", 0,
+                            "part", summaryPart(""))));
+                    out.add(ev(seq, "response.reasoning_summary_text.delta", fields("item_id", id, "output_index", idx, "summary_index", 0, "delta", text)));
+                    out.add(ev(seq, "response.reasoning_summary_text.done", fields("item_id", id, "output_index", idx, "summary_index", 0, "text", text)));
+                    out.add(ev(seq, "response.reasoning_summary_part.done", fields("item_id", id, "output_index", idx, "summary_index", 0,
+                            "part", summaryPart(text))));
+                }
                 case "function_call" -> {
                     pending.put("status", "in_progress");
                     pending.put("arguments", "");
@@ -1281,7 +1359,10 @@ public class OpenAiResponsesController {
         return Flux.fromIterable(out);
     }
 
-    /** Chunks as typed Responses events, each with a {@code sequence_number}; no {@code [DONE]} terminator. */
+    /**
+     * Chunks as typed Responses events, each with a {@code sequence_number}; no {@code [DONE]} terminator. Reasoning text
+     * opens a {@code reasoning} output item (summary events) that is closed when the answer text starts or the stream ends.
+     */
     static Flux<ServerSentEvent<String>> sse(Flux<LlmStreamChunk> chunks, Map<String, Object> req, String requestedModel,
             String respId, Saver saver) {
         long created = System.currentTimeMillis() / 1000;
@@ -1289,8 +1370,16 @@ public class OpenAiResponsesController {
         int[] seq = {0};
         String[] model = {requestedModel};
         StringBuilder text = new StringBuilder();
+        StringBuilder reasoning = new StringBuilder();
+        String[] reasoningId = {null};
+        int[] reasoningIdx = {-1};
+        boolean[] reasoningOpen = {false};
         List<LlmToolCall> calls = new ArrayList<>();
         boolean[] started = {false};
+        int[] msgIdx = {-1};
+        int[] nextIdx = {0};
+        // completed items by output_index (reasoning and message may be interleaved, so the order is kept explicitly)
+        java.util.TreeMap<Integer, Map<String, Object>> done = new java.util.TreeMap<>();
         Set<String> custom = customToolNames(req);
 
         Flux<ServerSentEvent<String>> head = Flux.defer(() -> Flux.just(
@@ -1302,32 +1391,55 @@ public class OpenAiResponsesController {
                 model[0] = c.getModel();
             }
             List<ServerSentEvent<String>> out = new ArrayList<>();
+            String r = c.getReasoningDelta();
+            if (r != null && !r.isEmpty()) {
+                if (!reasoningOpen[0]) {
+                    reasoningOpen[0] = true;
+                    reasoningId[0] = newId("rs_");
+                    reasoningIdx[0] = nextIdx[0]++;
+                    reasoning.setLength(0);
+                    out.add(ev(seq, "response.output_item.added", Map.of("output_index", reasoningIdx[0],
+                            "item", reasoningItem(reasoningId[0], "", "in_progress"))));
+                    out.add(ev(seq, "response.reasoning_summary_part.added", fields("item_id", reasoningId[0],
+                            "output_index", reasoningIdx[0], "summary_index", 0, "part", summaryPart(""))));
+                }
+                reasoning.append(r);
+                out.add(ev(seq, "response.reasoning_summary_text.delta", fields("item_id", reasoningId[0],
+                        "output_index", reasoningIdx[0], "summary_index", 0, "delta", r)));
+            }
             String d = c.getDeltaContent();
             if (d != null && !d.isEmpty()) {
+                if (reasoningOpen[0]) {
+                    done.put(reasoningIdx[0], closeReasoning(out, seq, reasoningId[0], reasoningIdx[0], reasoning.toString()));
+                    reasoningOpen[0] = false;
+                }
                 if (!started[0]) {
                     started[0] = true;
-                    out.add(ev(seq, "response.output_item.added", Map.of("output_index", 0, "item", messageItem(msgId, "", "in_progress"))));
-                    out.add(ev(seq, "response.content_part.added", fields("item_id", msgId, "output_index", 0, "content_index", 0,
+                    msgIdx[0] = nextIdx[0]++;
+                    out.add(ev(seq, "response.output_item.added", Map.of("output_index", msgIdx[0], "item", messageItem(msgId, "", "in_progress"))));
+                    out.add(ev(seq, "response.content_part.added", fields("item_id", msgId, "output_index", msgIdx[0], "content_index", 0,
                             "part", textPart(""))));
                 }
                 text.append(d);
-                out.add(ev(seq, "response.output_text.delta", fields("item_id", msgId, "output_index", 0, "content_index", 0, "delta", d)));
+                out.add(ev(seq, "response.output_text.delta", fields("item_id", msgId, "output_index", msgIdx[0], "content_index", 0, "delta", d)));
             }
             if (c.getToolCalls() != null) {
                 calls.addAll(c.getToolCalls());
             }
             if (c.isFinished()) {
-                int idx = 0;
-                List<Map<String, Object>> output = new ArrayList<>();
+                if (reasoningOpen[0]) {
+                    done.put(reasoningIdx[0], closeReasoning(out, seq, reasoningId[0], reasoningIdx[0], reasoning.toString()));
+                    reasoningOpen[0] = false;
+                }
                 if (started[0]) {
                     String full = text.toString();
-                    out.add(ev(seq, "response.output_text.done", fields("item_id", msgId, "output_index", 0, "content_index", 0, "text", full)));
-                    out.add(ev(seq, "response.content_part.done", fields("item_id", msgId, "output_index", 0, "content_index", 0, "part", textPart(full))));
+                    out.add(ev(seq, "response.output_text.done", fields("item_id", msgId, "output_index", msgIdx[0], "content_index", 0, "text", full)));
+                    out.add(ev(seq, "response.content_part.done", fields("item_id", msgId, "output_index", msgIdx[0], "content_index", 0, "part", textPart(full))));
                     Map<String, Object> item = messageItem(msgId, full, "completed");
-                    out.add(ev(seq, "response.output_item.done", Map.of("output_index", 0, "item", item)));
-                    output.add(item);
-                    idx = 1;
+                    out.add(ev(seq, "response.output_item.done", Map.of("output_index", msgIdx[0], "item", item)));
+                    done.put(msgIdx[0], item);
                 }
+                int idx = nextIdx[0];
                 for (LlmToolCall t : calls) {
                     if (custom.contains(t.name())) {
                         Map<String, Object> item = toolCallItem(t, "completed", custom);
@@ -1339,7 +1451,7 @@ public class OpenAiResponsesController {
                         out.add(ev(seq, "response.custom_tool_call_input.delta", fields("item_id", id, "output_index", idx, "delta", item.get("input"))));
                         out.add(ev(seq, "response.custom_tool_call_input.done", fields("item_id", id, "output_index", idx, "input", item.get("input"))));
                         out.add(ev(seq, "response.output_item.done", Map.of("output_index", idx, "item", item)));
-                        output.add(item);
+                        done.put(idx, item);
                         idx++;
                         continue;
                     }
@@ -1350,15 +1462,16 @@ public class OpenAiResponsesController {
                     out.add(ev(seq, "response.function_call_arguments.done", fields("item_id", fcId, "output_index", idx, "arguments", t.arguments())));
                     Map<String, Object> item = functionCallItem(fcId, t, "completed");
                     out.add(ev(seq, "response.output_item.done", Map.of("output_index", idx, "item", item)));
-                    output.add(item);
+                    done.put(idx, item);
                     idx++;
                 }
-                if (output.isEmpty()) {
-                    output.add(messageItem(msgId, "", "completed"));
+                if (done.isEmpty()) {
+                    done.put(0, messageItem(msgId, "", "completed"));
                 }
-                Map<String, Object> done = response(req, respId, model[0], created, "completed", null, output, c.getUsage());
-                saver.save(done, answerOf(output));
-                out.add(ev(seq, "response.completed", Map.of("response", done)));
+                List<Map<String, Object>> output = new ArrayList<>(done.values());
+                Map<String, Object> fin = response(req, respId, model[0], created, "completed", null, output, c.getUsage());
+                saver.save(fin, answerOf(output));
+                out.add(ev(seq, "response.completed", Map.of("response", fin)));
             }
             return Flux.fromIterable(out);
         });
@@ -1366,6 +1479,47 @@ public class OpenAiResponsesController {
             LlmErrorCode code = e instanceof LlmException le ? le.getErrorCode() : LlmErrorCode.LLM_INTERNAL_ERROR;
             return Flux.just(ev(seq, "error", fields("code", OpenAiErrors.codeOf(code), "message", String.valueOf(e.getMessage()), "param", null)));
         });
+    }
+
+    /** Ends a streamed reasoning item: summary text, summary part and item done events; returns the completed item. */
+    private static Map<String, Object> closeReasoning(List<ServerSentEvent<String>> out, int[] seq, String id, int idx, String text) {
+        out.add(ev(seq, "response.reasoning_summary_text.done", fields("item_id", id, "output_index", idx, "summary_index", 0, "text", text)));
+        out.add(ev(seq, "response.reasoning_summary_part.done", fields("item_id", id, "output_index", idx, "summary_index", 0,
+                "part", summaryPart(text))));
+        Map<String, Object> item = reasoningItem(id, text, "completed");
+        out.add(ev(seq, "response.output_item.done", Map.of("output_index", idx, "item", item)));
+        return item;
+    }
+
+    /** A {@code reasoning} output item with one {@code summary_text} part (empty text: no summary yet). */
+    static Map<String, Object> reasoningItem(String id, String text, String status) {
+        Map<String, Object> m = new LinkedHashMap<>();
+        m.put("id", id);
+        m.put("type", "reasoning");
+        m.put("status", status);
+        m.put("summary", "completed".equals(status) || !text.isEmpty() ? List.of(summaryPart(text)) : List.of());
+        return m;
+    }
+
+    private static Map<String, Object> summaryPart(String text) {
+        Map<String, Object> p = new LinkedHashMap<>();
+        p.put("type", "summary_text");
+        p.put("text", text);
+        return p;
+    }
+
+    /** Joined text of a reasoning item's summary parts. */
+    @SuppressWarnings("unchecked")
+    static String summaryText(Map<String, Object> item) {
+        StringBuilder sb = new StringBuilder();
+        if (item.get("summary") instanceof List<?> parts) {
+            for (Object p : parts) {
+                if (p instanceof Map<?, ?> pm && pm.get("text") != null) {
+                    sb.append(pm.get("text"));
+                }
+            }
+        }
+        return sb.toString();
     }
 
     private static Map<String, Object> fields(Object... kv) {

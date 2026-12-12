@@ -37,7 +37,7 @@ class OpenAiTranscriptionEndpointTest {
         }
     }
 
-    private static MockMvc mvc(Stt a) {
+    static MockMvc mvc(Stt a) {
         Rig r = new Rig().build();
         r.registry = new com.llmate.provider.ProviderRegistry(List.of(a));
         r.router = new LlmRouter(r.registry, r.props);

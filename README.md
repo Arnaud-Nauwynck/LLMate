@@ -541,6 +541,42 @@ mvn test
 mvn test -Dtest=LLMateApplicationTests
 ```
 
+### OpenAI SDK smoke test
+
+`tools/openai-sdk-smoke.py` drives a running LLMate with the official `openai` Python SDK: chat (blocking, stream, tools), completions, embeddings (float, base64), models, responses (blocking, stream, `previous_response_id`), conversations and moderations. It exits 0 when all 12 checks pass.
+
+```bash
+pip install openai
+
+# 1. Start the fake OpenAI-compatible upstream (stdlib only, no key needed)
+python3 tools/openai-fake-upstream.py 9911
+
+# 2. Start LLMate with the openai deployment pointed at the fake, and the other
+#    providers off (the DataSource is excluded because the smoke test needs no store)
+SPRING_AI_OPENAI_BASE_URL=http://127.0.0.1:9911 SPRING_AI_OPENAI_API_KEY=sk-fake \
+SPRING_AI_MISTRALAI_API_KEY=sk-fake LLMATE_PROVIDERS_OPENAI_ENABLED=true \
+LLMATE_PROVIDERS_ANTHROPIC_ENABLED=false LLMATE_PROVIDERS_OLLAMA_ENABLED=false \
+LLMATE_PROVIDERS_GOOGLEGENAI_ENABLED=false \
+SPRING_AUTOCONFIGURE_EXCLUDE=org.springframework.boot.jdbc.autoconfigure.DataSourceAutoConfiguration \
+java -jar target/llmate-exec.jar
+
+# 3. Run the smoke test (defaults: http://localhost:8080/v1, model gpt-4o)
+python3 tools/openai-sdk-smoke.py
+```
+
+Environment overrides for step 3: `LLMATE_BASE_URL` (LLMate `/v1` root), `LLMATE_API_KEY`, `LLMATE_MODEL`, `LLMATE_EMBED_MODEL`. Against a real OpenAI key, skip step 1 and set `SPRING_AI_OPENAI_BASE_URL=https://api.openai.com` and `SPRING_AI_OPENAI_API_KEY` to your key (keep keys out of committed files).
+
+### OpenAI Agents SDK smoke test
+
+`tools/openai-agents-smoke.py` runs an `openai-agents` (Python) agent against a running LLMate `/v1/responses`: a triage agent hands off to a specialist (blocking run), and a standalone agent with one function tool runs blocking and streamed. It exits 0 when all 7 checks pass. It uses the same fake upstream and LLMate setup as the section above, and the same `LLMATE_BASE_URL` / `LLMATE_API_KEY` / `LLMATE_MODEL` overrides.
+
+```bash
+pip install openai openai-agents
+python3 tools/openai-agents-smoke.py
+```
+
+The function-tool checks use a standalone agent because the fake upstream answers a tool call only on requests with no tool message yet, and the SDK's handoff output is one.
+
 ---
 
 ## Deployment

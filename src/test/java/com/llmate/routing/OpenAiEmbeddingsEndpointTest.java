@@ -1,15 +1,22 @@
 package com.llmate.routing;
 
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.junit.jupiter.api.Assumptions.assumeTrue;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
 import com.llmate.model.*;
 import com.llmate.openai.OpenAiController;
+import com.fasterxml.jackson.core.type.TypeReference;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.llmate.openai.OpenApiExamples;
 import com.llmate.openai.OpenAiExceptionHandler;
 import com.llmate.provider.LlmProviderAdapter;
 import com.llmate.routing.RouterTestSupport.Rig;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import org.junit.jupiter.api.Test;
 import org.springframework.http.MediaType;
@@ -96,6 +103,41 @@ class OpenAiEmbeddingsEndpointTest {
                         .content("{\"model\":\"a/emb\",\"input\":[[]]}"))
                 .andExpect(status().isBadRequest())
                 .andExpect(jsonPath("$.error.param").value("input"));
+    }
+
+    /** Replays the documented createEmbedding example and checks the response has the documented keys. */
+    @Test
+    void documentedCreateEmbeddingExampleGetsTheDocumentedKeys() throws Exception {
+        assumeTrue(OpenApiExamples.available(), "openai-spec not copied into src/test/resources");
+        Map<String, Object> req = new LinkedHashMap<>(OpenApiExamples.request("createEmbedding"));
+        req.put("model", "a/" + req.get("model"));
+        Map<String, Object> documented = OpenApiExamples.response("createEmbedding");
+
+        ObjectMapper json = new ObjectMapper();
+        String body = mvc().perform(post("/v1/embeddings").contentType(MediaType.APPLICATION_JSON)
+                        .content(json.writeValueAsString(req)))
+                .andExpect(status().isOk())
+                .andReturn().getResponse().getContentAsString();
+        Map<String, Object> actual = json.readValue(body, new TypeReference<Map<String, Object>>() {});
+
+        assertThat(actual.keySet()).containsAll(documented.keySet());
+        assertThat(actual.get("object")).isEqualTo(documented.get("object"));
+        Map<String, Object> item = firstItem(actual);
+        Map<String, Object> documentedItem = firstItem(documented);
+        assertThat(item.keySet()).containsAll(documentedItem.keySet());
+        assertThat(item.get("object")).isEqualTo(documentedItem.get("object"));
+        assertThat(item.get("index")).isEqualTo(documentedItem.get("index"));
+        assertThat(usageOf(actual).keySet()).containsAll(usageOf(documented).keySet());
+    }
+
+    @SuppressWarnings("unchecked")
+    private static Map<String, Object> firstItem(Map<String, Object> envelope) {
+        return ((List<Map<String, Object>>) envelope.get("data")).get(0);
+    }
+
+    @SuppressWarnings("unchecked")
+    private static Map<String, Object> usageOf(Map<String, Object> envelope) {
+        return (Map<String, Object>) envelope.get("usage");
     }
 
     @Test

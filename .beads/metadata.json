@@ -1,0 +1,7 @@
+{
+  "database": "dolt",
+  "backend": "dolt",
+  "dolt_mode": "embedded",
+  "dolt_database": "LLMate_work",
+  "project_id": "bf096ad5-eb51-4c52-a0b6-4a5979fcef39"
+}

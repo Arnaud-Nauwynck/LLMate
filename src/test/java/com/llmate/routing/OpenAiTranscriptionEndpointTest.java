@@ -116,4 +116,40 @@ class OpenAiTranscriptionEndpointTest {
                 .andExpect(status().isOk())
                 .andExpect(content().string("1\n00:00:00,000 --> 00:00:01,500\nHi\n\n"));
     }
+
+    @Test
+    void srtWithSeveralSegmentsKeepsNumbersAndHourTimes() throws Exception {
+        Stt a = new Stt();
+        a.segments = List.of(new LlmTranscriptionResponse.Segment(0, 0.0, 1.5, "Hi"),
+                new LlmTranscriptionResponse.Segment(1, 3661.25, 3662.0, "  Bye  "));
+        mvc(a).perform(multipart("/v1/audio/transcriptions").file(wav())
+                        .param("model", "a/whisper-1").param("response_format", "srt"))
+                .andExpect(status().isOk())
+                .andExpect(content().string("1\n00:00:00,000 --> 00:00:01,500\nHi\n\n"
+                        + "2\n01:01:01,250 --> 01:01:02,000\nBye\n\n"));
+    }
+
+    @Test
+    void vttWithSegmentsIsWebVtt() throws Exception {
+        Stt a = new Stt();
+        a.segments = List.of(new LlmTranscriptionResponse.Segment(0, 0.0, 1.5, "Hi"),
+                new LlmTranscriptionResponse.Segment(1, 3661.25, 3662.0, "Bye"));
+        mvc(a).perform(multipart("/v1/audio/transcriptions").file(wav())
+                        .param("model", "a/whisper-1").param("response_format", "vtt"))
+                .andExpect(status().isOk())
+                .andExpect(content().string("WEBVTT\n\n00:00:00.000 --> 00:00:01.500\nHi\n\n"
+                        + "01:01:01.250 --> 01:01:02.000\nBye\n\n"));
+    }
+
+    @Test
+    void srtAndVttWithoutSegmentsAreRefused() throws Exception {
+        Stt a = new Stt();
+        MockMvc m = mvc(a);
+        for (String fmt : List.of("srt", "vtt")) {
+            m.perform(multipart("/v1/audio/transcriptions").file(wav())
+                            .param("model", "a/whisper-1").param("response_format", fmt))
+                    .andExpect(status().isBadRequest())
+                    .andExpect(jsonPath("$.error.param").value("response_format"));
+        }
+    }
 }

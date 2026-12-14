@@ -57,9 +57,13 @@ class OpenAiSpeechEndpointTest {
                 .content("{\"model\":\"a/tts-1\",\"input\":\"x\"}"))
                 .andExpect(status().isBadRequest()).andExpect(jsonPath("$.error.param").value("voice"));
 
-        m.perform(post("/v1/audio/speech").contentType(MediaType.APPLICATION_JSON)
-                .content("{\"model\":\"a/tts-1\",\"input\":\"x\",\"voice\":\"nova\",\"stream_format\":\"sse\"}"))
-                .andExpect(status().isBadRequest()).andExpect(jsonPath("$.error.param").value("stream_format"));
+        // no openai-passthrough deployment: the SDK adapter's one synthesis, as speech.audio.delta then speech.audio.done
+        String sse = m.perform(post("/v1/audio/speech").contentType(MediaType.APPLICATION_JSON)
+                .content("{\"model\":\"a/tts-1\",\"input\":\"hello\",\"voice\":\"nova\",\"stream_format\":\"sse\"}"))
+                .andExpect(status().isOk()).andExpect(content().contentType("text/event-stream"))
+                .andReturn().getResponse().getContentAsString();
+        assertThat(sse).isEqualTo("data: {\"type\":\"speech.audio.delta\",\"audio\":\"AQID\"}\n\n"
+                + "data: {\"type\":\"speech.audio.done\",\"usage\":{\"input_tokens\":1,\"output_tokens\":0,\"total_tokens\":1}}\n\n");
         m.perform(post("/v1/images/generations").contentType(MediaType.APPLICATION_JSON)
                 .content("{\"model\":\"a/img\",\"prompt\":\"cat\",\"stream\":true}"))
                 .andExpect(status().isBadRequest()).andExpect(jsonPath("$.error.param").value("stream"));
@@ -72,6 +76,16 @@ class OpenAiSpeechEndpointTest {
                 .file(new org.springframework.mock.web.MockMultipartFile("file", "a.wav", "audio/wav", new byte[] {1}))
                 .param("model", "a/whisper").param("timestamp_granularities[]", "word"))
                 .andExpect(status().isBadRequest()).andExpect(jsonPath("$.error.param").value("timestamp_granularities"))
+                .andExpect(jsonPath("$.error.code").value("unsupported_parameter"));
+        m.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.multipart("/v1/audio/transcriptions")
+                .file(new org.springframework.mock.web.MockMultipartFile("file", "a.wav", "audio/wav", new byte[] {1}))
+                .param("model", "a/whisper").param("keywords[]", "LLMate"))
+                .andExpect(status().isBadRequest()).andExpect(jsonPath("$.error.param").value("keywords"))
+                .andExpect(jsonPath("$.error.code").value("unsupported_parameter"));
+        m.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.multipart("/v1/audio/transcriptions")
+                .file(new org.springframework.mock.web.MockMultipartFile("file", "a.wav", "audio/wav", new byte[] {1}))
+                .param("model", "a/whisper").param("languages[]", "fr"))
+                .andExpect(status().isBadRequest()).andExpect(jsonPath("$.error.param").value("languages"))
                 .andExpect(jsonPath("$.error.code").value("unsupported_parameter"));
     }
 }

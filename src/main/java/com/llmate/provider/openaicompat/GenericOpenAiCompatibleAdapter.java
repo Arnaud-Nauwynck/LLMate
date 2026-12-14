@@ -24,6 +24,8 @@ public class GenericOpenAiCompatibleAdapter extends OpenAiCompatibleProviderAdap
   private final String deploymentModel;
   /** Entra ID token source of an {@code azure-openai} deployment that authenticates with Entra; else null. */
   private final AzureEntraTokenSource entra;
+  /** Audio translation and transcription over the deployment's own endpoint (Azure layout for {@code azure-openai}). */
+  private final com.llmate.provider.openai.OpenAiAudioTranslator audio;
 
   public GenericOpenAiCompatibleAdapter(Deployment d) {
     this(d, null);
@@ -41,6 +43,12 @@ public class GenericOpenAiCompatibleAdapter extends OpenAiCompatibleProviderAdap
     this.imageModel = azure ? azureImageModel(d, httpTimeout) : null;
     this.deploymentModel = d.model();
     this.entra = azure && AzureEntraTokenSource.isEntra(d) ? AzureEntraTokenSource.forDeployment(d) : null;
+    this.audio = azure
+        ? com.llmate.provider.openai.OpenAiAudioTranslator.azure(d.baseUrl(), d.apiKey(), httpTimeout, d.id(), d.model(),
+            d.options().get(Deployment.API_VERSION), entra == null ? null : entra::get)
+        : new com.llmate.provider.openai.OpenAiAudioTranslator(
+            d.baseUrl() == null || d.baseUrl().isBlank() ? "https://api.openai.com/v1" : d.baseUrl(), d.apiKey(),
+            httpTimeout, d.id());
   }
 
   private static org.springframework.ai.openai.OpenAiImageModel azureImageModel(Deployment d, java.time.Duration httpTimeout) {
@@ -122,8 +130,31 @@ public class GenericOpenAiCompatibleAdapter extends OpenAiCompatibleProviderAdap
   @Override
   public Set<LlmCapability> capabilities() {
     return imageModel == null
-        ? Set.of(LlmCapability.CHAT, LlmCapability.STREAMING, LlmCapability.EMBEDDINGS)
-        : Set.of(LlmCapability.CHAT, LlmCapability.STREAMING, LlmCapability.EMBEDDINGS, LlmCapability.IMAGE_GENERATION);
+        ? Set.of(LlmCapability.CHAT, LlmCapability.STREAMING, LlmCapability.EMBEDDINGS, LlmCapability.AUDIO_TRANSCRIPTION)
+        : Set.of(LlmCapability.CHAT, LlmCapability.STREAMING, LlmCapability.EMBEDDINGS, LlmCapability.AUDIO_TRANSCRIPTION,
+            LlmCapability.IMAGE_GENERATION);
+  }
+
+  /** Audio translation to English text ({@code /audio/translations}) on the deployment's endpoint. */
+  @Override
+  public com.llmate.model.LlmTranscriptionResponse translate(com.llmate.model.LlmTranscriptionRequest request) {
+    return audioCall(() -> audio.translate(request));
+  }
+
+  /** Audio transcription ({@code /audio/transcriptions}) on the deployment's endpoint. */
+  @Override
+  public com.llmate.model.LlmTranscriptionResponse transcribe(com.llmate.model.LlmTranscriptionRequest request) {
+    return audioCall(() -> audio.transcribe(request));
+  }
+
+  private com.llmate.model.LlmTranscriptionResponse audioCall(java.util.function.Supplier<com.llmate.model.LlmTranscriptionResponse> call) {
+    try {
+      return call.get();
+    } catch (com.llmate.exception.LlmException ex) {
+      throw ex;
+    } catch (RuntimeException ex) {
+      throw com.llmate.provider.ProviderErrorClassifier.classify(id, ex);
+    }
   }
 
   /** Azure image generation (the deployment name is the model); other compatible servers do not advertise it. */

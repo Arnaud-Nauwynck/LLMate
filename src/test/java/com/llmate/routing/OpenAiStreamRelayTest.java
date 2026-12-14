@@ -106,6 +106,27 @@ class OpenAiStreamRelayTest {
     }
 
     @Test
+    void transcriptionKeywordsAndLanguagesAreForwardedAsReceived() throws Exception {
+        Wire a = new Wire("application/json", "{\"text\":\"hi\"}");
+        String out = mvc(a).perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.multipart("/v1/audio/transcriptions")
+                        .file(new org.springframework.mock.web.MockMultipartFile("file", "a.wav", "audio/wav", new byte[] {1, 2}))
+                        .part(new org.springframework.mock.web.MockPart("model", "a/gpt-transcribe".getBytes(StandardCharsets.UTF_8)))
+                        .part(new org.springframework.mock.web.MockPart("keywords[]", "LLMate".getBytes(StandardCharsets.UTF_8)))
+                        .part(new org.springframework.mock.web.MockPart("languages[]", "fr".getBytes(StandardCharsets.UTF_8)))
+                        .part(new org.springframework.mock.web.MockPart("languages[]", "en".getBytes(StandardCharsets.UTF_8)))
+                        .param("model", "a/gpt-transcribe")
+                        .param("keywords[]", "LLMate").param("languages[]", "fr")
+                        .param("languages[]", "en"))
+                .andExpect(status().isOk()).andReturn().getResponse().getContentAsString();
+        assertThat(out).contains("\"text\"");
+        LlmPassthroughRequest c = a.calls.get(0);
+        assertThat(c.path()).isEqualTo("/audio/transcriptions");
+        String sent = new String(c.body(), StandardCharsets.ISO_8859_1);
+        assertThat(sent).contains("name=\"keywords[]\"").contains("LLMate")
+                .contains("name=\"languages[]\"");
+    }
+
+    @Test
     void completionsWithSuffixAreForwardedToTheWireDeployment() throws Exception {
         Wire a = new Wire("application/json", "{\"object\":\"text_completion\",\"choices\":[{\"text\":\"x\"}]}");
         var r = new RouterTestSupport.Rig();

@@ -25,23 +25,30 @@ import java.util.Map;
  * translation call and its transcription model is global only, so this sends the OpenAI multipart request itself (JDK
  * {@link HttpClient}, no retries: the router owns them). Translation output is always English text.
  */
-final class OpenAiAudioTranslator {
+public final class OpenAiAudioTranslator {
 
     static final String PROVIDER = "openai";
     private static final ObjectMapper JSON = new ObjectMapper();
+    private static final String AZURE_API_VERSION = "2024-10-21";
 
     private final HttpClient http;
     private final String baseUrl;
     private final String apiKey;
     private final Duration timeout;
     private final String provider;
+    /** Azure only: the resource root, the deployment (the model) and the api-version; null for OpenAI. */
+    private final String azureRoot;
+    private final String azureDeployment;
+    private final String azureApiVersion;
+    /** Azure only: Entra ID bearer token source (sent instead of {@code api-key}); null for an API key. */
+    private final java.util.function.Supplier<String> azureBearer;
 
     OpenAiAudioTranslator(String baseUrl, String apiKey, Duration timeout) {
         this(baseUrl, apiKey, timeout, PROVIDER);
     }
 
     /** {@code provider}: id reported in responses and errors (the deployment id on model-list deployments). */
-    OpenAiAudioTranslator(String baseUrl, String apiKey, Duration timeout, String provider) {
+    public OpenAiAudioTranslator(String baseUrl, String apiKey, Duration timeout, String provider) {
         this.provider = provider;
         // spring.ai.openai.base-url is the bare host (Spring AI adds /v1); LLMate's own base URLs include it
         String base = baseUrl.endsWith("/") ? baseUrl.substring(0, baseUrl.length() - 1) : baseUrl;
@@ -49,10 +56,36 @@ final class OpenAiAudioTranslator {
         this.apiKey = apiKey;
         this.timeout = timeout;
         this.http = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(10)).build();
+        this.azureRoot = null;
+        this.azureDeployment = null;
+        this.azureApiVersion = null;
+        this.azureBearer = null;
+    }
+
+    private OpenAiAudioTranslator(String root, String apiKey, Duration timeout, String provider, String deployment,
+            String apiVersion, java.util.function.Supplier<String> bearer) {
+        this.provider = provider;
+        this.baseUrl = null;
+        this.apiKey = apiKey;
+        this.timeout = timeout;
+        this.http = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(10)).build();
+        this.azureRoot = root.endsWith("/") ? root.substring(0, root.length() - 1) : root;
+        this.azureDeployment = deployment;
+        this.azureApiVersion = apiVersion == null || apiVersion.isBlank() ? AZURE_API_VERSION : apiVersion;
+        this.azureBearer = bearer;
+    }
+
+    /**
+     * Azure OpenAI deployment: {@code {root}/openai/deployments/{deployment}/audio/...?api-version=}, authenticated with
+     * {@code api-key}, or with the Entra bearer token when {@code bearer} is given.
+     */
+    public static OpenAiAudioTranslator azure(String root, String apiKey, Duration timeout, String provider,
+            String deployment, String apiVersion, java.util.function.Supplier<String> bearer) {
+        return new OpenAiAudioTranslator(root, apiKey, timeout, provider, deployment, apiVersion, bearer);
     }
 
     /** Sends the request; {@code language} is not an OpenAI field of translations and is ignored. */
-    LlmTranscriptionResponse translate(LlmTranscriptionRequest request) {
+    public LlmTranscriptionResponse translate(LlmTranscriptionRequest request) {
         String fmt = request.getResponseFormat() != null ? request.getResponseFormat() : "json";
         return send("/audio/translations", request, fmt, false);
     }
@@ -61,7 +94,7 @@ final class OpenAiAudioTranslator {
      * Transcription; whisper models are asked for {@code verbose_json} (duration and segments: per-second price,
      * {@code srt} / {@code vtt} rendering), other models ({@code gpt-4o-transcribe}) for {@code json} with token usage.
      */
-    LlmTranscriptionResponse transcribe(LlmTranscriptionRequest request) {
+    public LlmTranscriptionResponse transcribe(LlmTranscriptionRequest request) {
         String model = request.getModel() != null ? request.getModel() : "whisper-1";
         boolean whisper = model.toLowerCase(java.util.Locale.ROOT).startsWith("whisper");
         return send("/audio/transcriptions", request, whisper ? "verbose_json" : "json", true);
@@ -76,10 +109,18 @@ final class OpenAiAudioTranslator {
         } catch (IOException e) {
             throw new LlmProviderException(provider, "cannot read the audio: " + e.getMessage(), e);
         }
-        HttpRequest.Builder b = HttpRequest.newBuilder(URI.create(baseUrl + path))
+        URI uri = azureDeployment == null ? URI.create(baseUrl + path)
+                : URI.create(azureRoot + "/openai/deployments/" + azureDeployment + path + "?api-version=" + azureApiVersion);
+        HttpRequest.Builder b = HttpRequest.newBuilder(uri)
                 .header("Content-Type", "multipart/form-data; boundary=" + boundary)
                 .POST(HttpRequest.BodyPublishers.ofByteArray(body));
-        if (apiKey != null && !apiKey.isBlank()) {
+        if (azureDeployment != null) {
+            if (azureBearer != null) {
+                b.header("Authorization", "Bearer " + azureBearer.get());
+            } else if (apiKey != null && !apiKey.isBlank()) {
+                b.header("api-key", apiKey);
+            }
+        } else if (apiKey != null && !apiKey.isBlank()) {
             b.header("Authorization", "Bearer " + apiKey);
         }
         if (timeout != null) {
@@ -115,6 +156,11 @@ final class OpenAiAudioTranslator {
         if (r.getTemperature() != null) {
             field(out, boundary, "temperature", String.valueOf(r.getTemperature()));
         }
+        if (transcribe && r.getTimestampGranularities() != null) {
+            for (String g : r.getTimestampGranularities()) {
+                field(out, boundary, "timestamp_granularities[]", g);
+            }
+        }
         String name = r.getAudioResource().getFilename() != null ? r.getAudioResource().getFilename() : "audio";
         out.write(("--" + boundary + crlf + "Content-Disposition: form-data; name=\"file\"; filename=\"" + name + "\""
                 + crlf + "Content-Type: application/octet-stream" + crlf + crlf).getBytes(StandardCharsets.UTF_8));
@@ -142,6 +188,18 @@ final class OpenAiAudioTranslator {
             Map<?, ?> m = JSON.readValue(body, Map.class);
             Object text = m.get("text");
             Object duration = m.get("duration");
+            List<LlmTranscriptionResponse.Word> words = new ArrayList<>();
+            if (m.get("words") instanceof List<?> ws) {
+                for (Object o : ws) {
+                    if (o instanceof Map<?, ?> w) {
+                        words.add(LlmTranscriptionResponse.Word.builder()
+                                .word(w.get("word") == null ? "" : w.get("word").toString())
+                                .start(doubleOf(w.get("start")))
+                                .end(doubleOf(w.get("end")))
+                                .build());
+                    }
+                }
+            }
             List<LlmTranscriptionResponse.Segment> segments = new ArrayList<>();
             if (m.get("segments") instanceof List<?> ss) {
                 for (Object o : ss) {
@@ -158,7 +216,7 @@ final class OpenAiAudioTranslator {
             String lang = language != null ? language : m.get("language") instanceof String l ? l : null;
             return new LlmTranscriptionResponse(provider, model, text == null ? "" : text.toString(), lang,
                     duration instanceof Number n ? n.doubleValue() : null, segments.isEmpty() ? null : segments,
-                    tokenUsage(m.get("usage")));
+                    tokenUsage(m.get("usage")), words.isEmpty() ? null : words);
         } catch (IOException e) {
             throw new LlmProviderException(provider, "audio answer is not JSON", e);
         }

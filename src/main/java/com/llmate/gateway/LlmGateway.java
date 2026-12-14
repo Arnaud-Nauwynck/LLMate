@@ -1191,6 +1191,7 @@ public class LlmGateway {
                     LlmTranscriptionRequest routed = new LlmTranscriptionRequest(r.resolvedProvider(),
                             modelOr(r, request.getModel()), request.getAudioResource(), request.getLanguage(),
                             request.getPrompt(), request.getResponseFormat(), request.getTemperature());
+                    routed.setTimestampGranularities(request.getTimestampGranularities());
                     return r.adapter().transcribe(routed);
                 });
     }

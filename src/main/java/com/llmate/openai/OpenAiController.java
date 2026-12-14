@@ -681,6 +681,10 @@ public class OpenAiController {
 
     // ── audio speech ─────────────────────────────────────────────────
 
+    /** BPE counter of the speech input for the {@code usage} of a synthesized {@code speech.audio.done}. */
+    private static final com.knuddels.jtokkit.api.Encoding SPEECH_TOKENS = com.knuddels.jtokkit.Encodings
+            .newLazyEncodingRegistry().getEncoding(com.knuddels.jtokkit.api.EncodingType.O200K_BASE);
+
     @PostMapping("/audio/speech")
     public ResponseEntity<?> audioSpeech(@RequestBody Map<String, Object> body,
             jakarta.servlet.http.HttpServletResponse http) throws java.io.IOException {
@@ -699,10 +703,18 @@ public class OpenAiController {
         if (!Set.of("mp3", "opus", "aac", "flac", "wav", "pcm").contains(format)) {
             throw new OpenAiBadRequest("unsupported response_format '" + format + "'", "response_format", "invalid_value");
         }
-        if ("sse".equals(body.get("stream_format"))) {
+        boolean sse = "sse".equals(body.get("stream_format"));
+        if (sse) {
+            // a wire deployment relays the upstream stream; without one the SDK adapter answers below
             var refusal = new OpenAiBadRequest("stream_format 'sse' needs an openai-passthrough deployment", "stream_format",
                     "unsupported_value");
-            return relayStream("/audio/speech", body, model, refusal, input.length(), http);
+            try {
+                return relayStream("/audio/speech", body, model, refusal, input.length(), http);
+            } catch (OpenAiBadRequest e) {
+                if (e != refusal) {
+                    throw e;
+                }
+            }
         }
         float speed = body.get("speed") instanceof Number n ? n.floatValue() : 1.0f;
         var meta = gateway.textToSpeechWithMeta(new LlmTtsRequest(null, model, input, voice, speed, format,
@@ -710,6 +722,26 @@ public class OpenAiController {
         LlmTtsResponse r = meta.value();
         Double cost = gateway.characterCostOfServed(meta.servedBy(), input.length());
         gateway.recordSpendOfServed(meta.servedBy(), cost);
+        if (sse) {
+            // one speech.audio.delta with the whole clip, then speech.audio.done; the SDK gives no audio token count,
+            // so output_tokens is 0 and input_tokens is the BPE count of the input text
+            int inputTokens = SPEECH_TOKENS.countTokensOrdinary(input);
+            var events = new StringBuilder();
+            var delta = new LinkedHashMap<String, Object>();
+            delta.put("type", "speech.audio.delta");
+            delta.put("audio", Base64.getEncoder().encodeToString(r.getAudio()));
+            var usage = new LinkedHashMap<String, Object>();
+            usage.put("input_tokens", inputTokens);
+            usage.put("output_tokens", 0);
+            usage.put("total_tokens", inputTokens);
+            var done = new LinkedHashMap<String, Object>();
+            done.put("type", "speech.audio.done");
+            done.put("usage", usage);
+            events.append("data: ").append(MAPPER.writeValueAsString(delta)).append("\n\n");
+            events.append("data: ").append(MAPPER.writeValueAsString(done)).append("\n\n");
+            return withRateLimit(ResponseEntity.ok(), gateway, meta.servedBy())
+                    .contentType(MediaType.parseMediaType("text/event-stream")).body(events.toString());
+        }
         String mt = switch (r.getFormat() == null ? format : r.getFormat()) {
             case "wav" -> "audio/wav";
             case "opus" -> "audio/opus";
@@ -739,24 +771,64 @@ public class OpenAiController {
             jakarta.servlet.http.HttpServletResponse httpResponse) throws java.io.IOException {
         String extra = Boolean.TRUE.equals(stream) ? "stream" : null;
         for (String n : List.of("timestamp_granularities", "include", "chunking_strategy", "known_speaker_names",
-                "known_speaker_references")) {
+                "known_speaker_references", "keywords", "languages")) {
             if (extra == null && (http.getParameter(n) != null || http.getParameter(n + "[]") != null)) {
                 extra = n;
             }
         }
-        if (extra != null) {
-            return forwardTranscription(http, httpResponse, model, extra, Boolean.TRUE.equals(stream));
+        if (extra != null && !"timestamp_granularities".equals(extra)) {
+            return forwardTranscription(http, httpResponse, model, extra, Boolean.TRUE.equals(stream), false);
         }
-        return audioText(file, model, language, prompt, responseFormat, temperature, false);
+        if (extra == null) {
+            return audioText(file, model, language, prompt, responseFormat, temperature, false);
+        }
+        // word / segment timestamps (LLMate_work-dci): a passthrough deployment forwards them as received; otherwise the
+        // adapter asks the upstream for them and returns words[] and segments[]
+        List<String> granularities = timestampGranularities(http);
+        ResponseEntity<?> forwarded = forwardTranscription(http, httpResponse, model, extra, false, true);
+        if (forwarded != null) {
+            return forwarded;
+        }
+        try {
+            return audioText(file, model, language, prompt, responseFormat, temperature, false, granularities);
+        } catch (com.llmate.exception.LlmNoProviderFoundException | com.llmate.exception.LlmNoDeploymentException
+                | UnsupportedOperationException e) {
+            throw new OpenAiBadRequest("'timestamp_granularities' is not supported on audio transcriptions of this model",
+                    "timestamp_granularities", "unsupported_parameter");
+        }
+    }
+
+    /** The {@code timestamp_granularities[]} values (word, segment); a value of another name is refused. */
+    private static List<String> timestampGranularities(jakarta.servlet.http.HttpServletRequest http) {
+        List<String> out = new ArrayList<>();
+        for (String n : List.of("timestamp_granularities[]", "timestamp_granularities")) {
+            String[] values = http.getParameterValues(n);
+            if (values == null) {
+                continue;
+            }
+            for (String v : values) {
+                if (v == null || v.isBlank()) {
+                    continue;
+                }
+                String g = v.trim();
+                if (!g.equals("word") && !g.equals("segment")) {
+                    throw new OpenAiBadRequest("'" + g + "' is not a valid timestamp granularity (word or segment)",
+                            "timestamp_granularities", "invalid_value");
+                }
+                out.add(g);
+            }
+        }
+        return out;
     }
 
     /**
      * Fields LLMate cannot produce itself (word timestamps, diarization, logprobs, {@code stream}) are forwarded as the
      * multipart arrived to an {@code openai-passthrough} deployment, as with streamed images; other groups answer 400.
      */
+    /** Null, when {@code orAdapter} and the model has no passthrough deployment (the caller then uses the adapter). */
     private ResponseEntity<?> forwardTranscription(jakarta.servlet.http.HttpServletRequest http,
-            jakarta.servlet.http.HttpServletResponse httpResponse, String model, String field, boolean stream)
-            throws java.io.IOException {
+            jakarta.servlet.http.HttpServletResponse httpResponse, String model, String field, boolean stream,
+            boolean orAdapter) throws java.io.IOException {
         if (model == null || model.isBlank()) {
             throw new OpenAiBadRequest("'model' is a required property", "model", "missing_required_parameter");
         }
@@ -773,6 +845,9 @@ public class OpenAiController {
             meta = gateway.passthroughWithMeta(model, req, Set.of());
         } catch (com.llmate.exception.LlmNoProviderFoundException | com.llmate.exception.LlmNoDeploymentException
                 | UnsupportedOperationException e) {
+            if (orAdapter) {
+                return null;
+            }
             throw refusal;
         }
         var r = meta.value();
@@ -817,6 +892,12 @@ public class OpenAiController {
 
     private ResponseEntity<?> audioText(org.springframework.web.multipart.MultipartFile file, String model, String language,
             String prompt, String responseFormat, Float temperature, boolean translate) throws java.io.IOException {
+        return audioText(file, model, language, prompt, responseFormat, temperature, translate, null);
+    }
+
+    private ResponseEntity<?> audioText(org.springframework.web.multipart.MultipartFile file, String model, String language,
+            String prompt, String responseFormat, Float temperature, boolean translate, List<String> granularities)
+            throws java.io.IOException {
         if (file == null || file.isEmpty()) {
             throw new OpenAiBadRequest("'file' is a required property", "file", "missing_required_parameter");
         }
@@ -837,6 +918,7 @@ public class OpenAiController {
             }
         };
         var request = new LlmTranscriptionRequest(null, model, audio, language, prompt, fmt, temperature);
+        request.setTimestampGranularities(granularities == null || granularities.isEmpty() ? null : granularities);
         var meta = translate ? gateway.translateWithMeta(request, null, null, Set.of())
                 : gateway.transcribeWithMeta(request, null, null, Set.of());
         LlmTranscriptionResponse r = meta.value();
@@ -866,6 +948,9 @@ public class OpenAiController {
             }
             if (r.getSegments() != null) {
                 out.put("segments", r.getSegments());
+            }
+            if (r.getWords() != null) {
+                out.put("words", r.getWords());
             }
         }
         return ok.contentType(MediaType.APPLICATION_JSON).body(out);

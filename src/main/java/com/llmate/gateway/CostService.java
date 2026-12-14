@@ -92,6 +92,40 @@ final class CostService {
         return usd * costFactor(r.resolvedProvider()) + fixedAmount(r.resolvedProvider());
     }
 
+    /**
+     * Cost of a token-priced image answer: {@code usage.input_tokens} at the input price, {@code usage.output_tokens} at the
+     * output price. Null when the answer has no usage or the model declares no token price (a per-image model).
+     */
+    Double tokenImageCostOfServed(String servedBy, java.util.Map<String, Object> wireBody) {
+        int slash = servedBy == null ? -1 : servedBy.indexOf('/');
+        if (slash < 0 || wireBody == null || !(wireBody.get("usage") instanceof java.util.Map<?, ?> u)) {
+            return null;
+        }
+        if (!(u.get("input_tokens") instanceof Number) && !(u.get("output_tokens") instanceof Number)) {
+            return null;
+        }
+        var r = new ProviderResolution(null, servedBy.substring(0, slash), servedBy.substring(slash + 1));
+        // the deployment's own per-million prices first, then the catalogue
+        Double inPrice;
+        Double outPrice;
+        var own = router.deployments().price(r).orElse(null);
+        if (own != null) {
+            inPrice = own[0];
+            outPrice = own[1];
+        } else {
+            var info = infoOf(r).orElse(null);
+            inPrice = info == null ? null : info.inCost();
+            outPrice = info == null ? null : info.outCost();
+        }
+        if (inPrice == null && outPrice == null) {
+            return null;
+        }
+        double inTokens = u.get("input_tokens") instanceof Number n ? n.doubleValue() : 0;
+        double outTokens = u.get("output_tokens") instanceof Number n ? n.doubleValue() : 0;
+        double usd = (inTokens * (inPrice != null ? inPrice : 0) + outTokens * (outPrice != null ? outPrice : 0)) / 1_000_000d;
+        return usd * costFactor(r.resolvedProvider()) + fixedAmount(r.resolvedProvider());
+    }
+
     private Double unitCost(String servedBy, long units, java.util.function.Function<com.llmate.routing.ModelCatalog.Info, Double> price,
             double perUnits) {
         int slash = servedBy == null ? -1 : servedBy.indexOf('/');

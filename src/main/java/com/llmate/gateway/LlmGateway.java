@@ -701,6 +701,11 @@ public class LlmGateway {
         return costs.imageCostOfServed(servedBy, n, size, quality);
     }
 
+    /** Token-priced cost of an image answer from its upstream {@code usage}; null when unpriced by tokens. */
+    public Double tokenImageCostOfServed(String servedBy, java.util.Map<String, Object> wireBody) {
+        return costs.tokenImageCostOfServed(servedBy, wireBody);
+    }
+
     public Double imageCostOfServed(String servedBy, int n) {
         return costs.imageCostOfServed(servedBy, n);
     }
@@ -1120,6 +1125,34 @@ public class LlmGateway {
 
     public LlmImageResponse generateImage(LlmImageRequest request) {
         return generateImageWithMeta(request).value();
+    }
+
+    /** Edit images ({@code /v1/images/edits}): the non-chat call loop (retries, fallbacks, cooldowns). Not cached. */
+    public OpResult<LlmImageResponse> editImageWithMeta(LlmImageEditRequest request, Integer numRetries, Double timeout,
+            Set<String> tags) {
+        return nonChat.callOpMeta(LlmCapability.IMAGE_GENERATION, request.getProvider(), request.getModel(), numRetries,
+                timeout, tags, r -> {
+                    LlmImageEditRequest routed = request.toBuilder()
+                            .provider(r.resolvedProvider())
+                            .model(modelOr(r, request.getModel()))
+                            .wire(request.getWire() == null ? null : request.getWire().forModel(r.resolvedModel()))
+                            .build();
+                    return r.adapter().editImage(routed);
+                });
+    }
+
+    /** Vary an image ({@code /v1/images/variations}): the non-chat call loop, as the edits. Not cached. */
+    public OpResult<LlmImageResponse> varyImageWithMeta(LlmImageEditRequest request, Integer numRetries, Double timeout,
+            Set<String> tags) {
+        return nonChat.callOpMeta(LlmCapability.IMAGE_GENERATION, request.getProvider(), request.getModel(), numRetries,
+                timeout, tags, r -> {
+                    LlmImageEditRequest routed = request.toBuilder()
+                            .provider(r.resolvedProvider())
+                            .model(modelOr(r, request.getModel()))
+                            .wire(request.getWire() == null ? null : request.getWire().forModel(r.resolvedModel()))
+                            .build();
+                    return r.adapter().varyImage(routed);
+                });
     }
 
     /** Transcribe audio to text. */

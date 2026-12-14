@@ -1185,7 +1185,10 @@ public class OpenAiController {
                 body.get("style") instanceof String st ? st : null, options, new LinkedHashMap<>(body));
         var meta = gateway.generateImageWithMeta(req);
         LlmImageResponse r = meta.value();
-        Double cost = gateway.imageCostOfServed(meta.servedBy(), r.getImages().size(), req.getSize(), req.getQuality());
+        // priced by the upstream tokens when the answer has usage and the model a token price, else per image
+        Double byTokens = gateway.tokenImageCostOfServed(meta.servedBy(), r.getWireBody());
+        Double cost = byTokens != null ? byTokens
+                : gateway.imageCostOfServed(meta.servedBy(), r.getImages().size(), req.getSize(), req.getQuality());
         gateway.recordSpendOfServed(meta.servedBy(), cost);
         if (r.getWireBody() != null) {
             return withRateLimit(ResponseEntity.ok(), gateway, meta.servedBy()).contentType(MediaType.APPLICATION_JSON).body(r.getWireBody());

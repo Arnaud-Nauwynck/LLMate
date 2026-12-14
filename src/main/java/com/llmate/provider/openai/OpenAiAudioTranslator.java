@@ -6,6 +6,9 @@ import com.llmate.exception.LlmException;
 import com.llmate.exception.LlmFailureKind;
 import com.llmate.exception.LlmProviderException;
 import com.llmate.exception.LlmRateLimitException;
+import com.llmate.model.LlmImageEditRequest;
+import com.llmate.model.LlmImageRequest;
+import com.llmate.model.LlmImageResponse;
 import com.llmate.model.LlmTranscriptionRequest;
 import com.llmate.model.LlmTranscriptionResponse;
 import java.io.IOException;
@@ -15,6 +18,7 @@ import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -109,10 +113,100 @@ public final class OpenAiAudioTranslator {
         } catch (IOException e) {
             throw new LlmProviderException(provider, "cannot read the audio: " + e.getMessage(), e);
         }
+        String answer = post(path, boundary, body);
+        return parse(provider, model, fmt, answer, transcribe ? null : "english");
+    }
+
+    /**
+     * Image edit ({@code /images/edits}, multipart): the source images as {@code image} (one) or {@code image[]} (several),
+     * the mask, the prompt and the options. The answer is kept as the upstream body too ({@code usage} included).
+     */
+    public LlmImageResponse edit(LlmImageEditRequest r) {
+        String model = r.getModel() != null ? r.getModel() : "gpt-image-1";
+        String boundary = "----llmate" + System.nanoTime();
+        byte[] body;
+        try {
+            body = editMultipart(boundary, r, model);
+        } catch (IOException e) {
+            throw new LlmProviderException(provider, "cannot read the image: " + e.getMessage(), e);
+        }
+        return parseImages(provider, model, post("/images/edits", boundary, body));
+    }
+
+    /**
+     * Image generation ({@code /images/generations}, JSON): the caller's body as received, with the model, prompt, n, size,
+     * quality and style of the request. The answer is kept as the upstream body too ({@code usage} included), for pricing.
+     */
+    public LlmImageResponse generate(LlmImageRequest r, String defaultModel) {
+        var body = new java.util.LinkedHashMap<String, Object>();
+        if (r.getWireBody() != null) {
+            body.putAll(r.getWireBody());
+        }
+        String model = r.getModel() != null ? r.getModel() : defaultModel;
+        body.put("model", model);
+        body.put("prompt", r.getPrompt());
+        body.put("n", r.getN() != null ? r.getN() : 1);
+        if (r.getSize() != null) {
+            body.put("size", r.getSize());
+        }
+        if (r.getQuality() != null) {
+            body.put("quality", r.getQuality());
+        }
+        if (r.getStyle() != null) {
+            body.put("style", r.getStyle());
+        }
+        byte[] json;
+        try {
+            json = JSON.writeValueAsBytes(body);
+        } catch (IOException e) {
+            throw new LlmProviderException(provider, "cannot encode the image request: " + e.getMessage(), e);
+        }
+        return parseImages(provider, model, postBytes("/images/generations", "application/json", json));
+    }
+
+    /**
+     * Image variation ({@code /images/variations}, multipart): the one source image with the count, size and response format.
+     * The prompt and the mask do not apply.
+     */
+    public LlmImageResponse vary(LlmImageEditRequest r) {
+        String model = r.getModel() != null ? r.getModel() : "dall-e-2";
+        String boundary = "----llmate" + System.nanoTime();
+        byte[] body;
+        try {
+            body = variationMultipart(boundary, r, model);
+        } catch (IOException e) {
+            throw new LlmProviderException(provider, "cannot read the image: " + e.getMessage(), e);
+        }
+        return parseImages(provider, model, post("/images/variations", boundary, body));
+    }
+
+    private static byte[] variationMultipart(String boundary, LlmImageEditRequest r, String model) throws IOException {
+        var out = new java.io.ByteArrayOutputStream();
+        field(out, boundary, "model", model);
+        optionalField(out, boundary, "n", r.getN());
+        optionalField(out, boundary, "size", r.getSize());
+        optionalField(out, boundary, "response_format", r.getResponseFormat());
+        for (Map.Entry<String, Object> e : r.getOptions().entrySet()) {
+            optionalField(out, boundary, e.getKey(), e.getValue());
+        }
+        for (LlmImageEditRequest.ImageUpload img : r.getImages()) {
+            file(out, boundary, "image", img);
+        }
+        out.write(("--" + boundary + "--\r\n").getBytes(StandardCharsets.UTF_8));
+        return out.toByteArray();
+    }
+
+    /** POSTs a multipart body to {@code path} (under {@code /v1}, or the Azure deployment) and returns the answer body. */
+    private String post(String path, String boundary, byte[] body) {
+        return postBytes(path, "multipart/form-data; boundary=" + boundary, body);
+    }
+
+    /** POSTs {@code body} with {@code contentType} to {@code path} (under {@code /v1}, or the Azure deployment). */
+    private String postBytes(String path, String contentType, byte[] body) {
         URI uri = azureDeployment == null ? URI.create(baseUrl + path)
                 : URI.create(azureRoot + "/openai/deployments/" + azureDeployment + path + "?api-version=" + azureApiVersion);
         HttpRequest.Builder b = HttpRequest.newBuilder(uri)
-                .header("Content-Type", "multipart/form-data; boundary=" + boundary)
+                .header("Content-Type", contentType)
                 .POST(HttpRequest.BodyPublishers.ofByteArray(body));
         if (azureDeployment != null) {
             if (azureBearer != null) {
@@ -138,7 +232,73 @@ public final class OpenAiAudioTranslator {
         if (res.statusCode() / 100 != 2) {
             throw httpError(res.statusCode(), res.headers().allValues("retry-after"), res.body());
         }
-        return parse(provider, model, fmt, res.body(), transcribe ? null : "english");
+        return res.body();
+    }
+
+    private static byte[] editMultipart(String boundary, LlmImageEditRequest r, String model) throws IOException {
+        var out = new java.io.ByteArrayOutputStream();
+        field(out, boundary, "model", model);
+        field(out, boundary, "prompt", r.getPrompt());
+        optionalField(out, boundary, "n", r.getN());
+        optionalField(out, boundary, "size", r.getSize());
+        optionalField(out, boundary, "quality", r.getQuality());
+        optionalField(out, boundary, "background", r.getBackground());
+        optionalField(out, boundary, "output_format", r.getOutputFormat());
+        optionalField(out, boundary, "input_fidelity", r.getInputFidelity());
+        optionalField(out, boundary, "response_format", r.getResponseFormat());
+        for (Map.Entry<String, Object> e : r.getOptions().entrySet()) {
+            optionalField(out, boundary, e.getKey(), e.getValue());
+        }
+        String imageName = r.getImages().size() > 1 ? "image[]" : "image";
+        for (LlmImageEditRequest.ImageUpload img : r.getImages()) {
+            file(out, boundary, imageName, img);
+        }
+        if (r.getMask() != null) {
+            file(out, boundary, "mask", r.getMask());
+        }
+        out.write(("--" + boundary + "--\r\n").getBytes(StandardCharsets.UTF_8));
+        return out.toByteArray();
+    }
+
+    private static void optionalField(java.io.ByteArrayOutputStream out, String boundary, String name, Object value) {
+        if (value != null) {
+            field(out, boundary, name, String.valueOf(value));
+        }
+    }
+
+    private static void file(java.io.ByteArrayOutputStream out, String boundary, String name,
+            LlmImageEditRequest.ImageUpload f) throws IOException {
+        String fname = f.filename() != null ? f.filename() : "image.png";
+        String ctype = f.contentType() != null ? f.contentType() : "application/octet-stream";
+        out.write(("--" + boundary + "\r\nContent-Disposition: form-data; name=\"" + name + "\"; filename=\"" + fname
+                + "\"\r\nContent-Type: " + ctype + "\r\n\r\n").getBytes(StandardCharsets.UTF_8));
+        out.write(f.bytes());
+        out.write("\r\n".getBytes(StandardCharsets.UTF_8));
+    }
+
+    /** The {@code data} of an images answer ({@code url} or {@code b64_json} per image), with {@code created}. */
+    static LlmImageResponse parseImages(String provider, String model, String body) {
+        try {
+            @SuppressWarnings("unchecked")
+            Map<String, Object> m = JSON.readValue(body, Map.class);
+            List<LlmImageResponse.GeneratedImage> images = new ArrayList<>();
+            if (m.get("data") instanceof List<?> data) {
+                for (Object o : data) {
+                    if (o instanceof Map<?, ?> d) {
+                        images.add(new LlmImageResponse.GeneratedImage(
+                                d.get("url") instanceof String u ? u : null,
+                                d.get("b64_json") instanceof String b ? b : null,
+                                d.get("revised_prompt") instanceof String p ? p : null));
+                    }
+                }
+            }
+            Instant created = m.get("created") instanceof Number n ? Instant.ofEpochSecond(n.longValue()) : null;
+            var out = new LlmImageResponse(provider, model, images, created);
+            out.setWireBody(m);
+            return out;
+        } catch (IOException e) {
+            throw new LlmProviderException(provider, "image answer is not JSON", e);
+        }
     }
 
     private static byte[] multipart(String boundary, LlmTranscriptionRequest r, String model, String fmt,

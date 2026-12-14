@@ -89,6 +89,26 @@ public interface LlmProviderAdapter {
     }
 
     /**
+     * Vary an image: new images like one source image ({@code /v1/images/variations}). Adapters that forward the caller's
+     * multipart as is (openai-passthrough) use {@link com.llmate.model.LlmImageEditRequest#getWire()}.
+     */
+    default LlmImageResponse varyImage(com.llmate.model.LlmImageEditRequest request) {
+        throw new UnsupportedOperationException(
+                "Provider '" + providerId() + "' does not support image variations. " +
+                        "Use an openai-passthrough deployment.");
+    }
+
+    /**
+     * Edit images from source images and an optional mask ({@code /v1/images/edits}). Adapters that forward the caller's
+     * multipart as is (openai-passthrough) use {@link com.llmate.model.LlmImageEditRequest#getWire()}.
+     */
+    default LlmImageResponse editImage(com.llmate.model.LlmImageEditRequest request) {
+        throw new UnsupportedOperationException(
+                "Provider '" + providerId() + "' does not support image edits. " +
+                        "Use an openai-passthrough deployment.");
+    }
+
+    /**
      * Translate audio to English text (LiteLLM {@code audio_translation}, OpenAI {@code /audio/translations}).
      * Only the response formats and the prompt / temperature of the request apply; the language is not an input.
      */

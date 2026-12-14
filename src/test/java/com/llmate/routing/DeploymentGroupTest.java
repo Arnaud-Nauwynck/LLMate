@@ -334,8 +334,10 @@ class DeploymentGroupTest {
         assertThat(a.providerId()).isEqualTo("oa-eu");
         assertThat(a.capabilities()).contains(com.llmate.model.LlmCapability.CHAT,
                 com.llmate.model.LlmCapability.EMBEDDINGS, com.llmate.model.LlmCapability.MODERATION,
-                com.llmate.model.LlmCapability.AUDIO_TRANSCRIPTION)
-                .doesNotContain(com.llmate.model.LlmCapability.IMAGE_GENERATION, com.llmate.model.LlmCapability.AUDIO_TTS);
+                com.llmate.model.LlmCapability.AUDIO_TRANSCRIPTION,
+                // images through the raw client (LLMate_work-wyi.1)
+                com.llmate.model.LlmCapability.IMAGE_GENERATION)
+                .doesNotContain(com.llmate.model.LlmCapability.AUDIO_TTS);
     }
 
     @Test

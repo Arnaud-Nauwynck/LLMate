@@ -231,17 +231,8 @@ public class OpenAiWireAdapter implements LlmProviderAdapter {
                 throw OpenAiWireClient.httpError(id, r.statusCode(), r.headers().allValues("retry-after"), r.body());
             }
             Map<String, Object> json = OpenAiWireMapper.JSON.readValue(r.body(), Map.class);
-            java.util.List<com.llmate.model.LlmImageResponse.GeneratedImage> images = new java.util.ArrayList<>();
-            if (json.get("data") instanceof java.util.List<?> data) {
-                for (Object o : data) {
-                    if (o instanceof Map<?, ?> m) {
-                        images.add(new com.llmate.model.LlmImageResponse.GeneratedImage((String) m.get("url"),
-                                (String) m.get("b64_json"), (String) m.get("revised_prompt")));
-                    }
-                }
-            }
-            java.time.Instant created = json.get("created") instanceof Number n ? java.time.Instant.ofEpochSecond(n.longValue()) : null;
-            var out = new com.llmate.model.LlmImageResponse(id, request.getModel(), images, created);
+            var out = new com.llmate.model.LlmImageResponse(id, request.getModel(), generatedImages(json),
+                    createdAt(json));
             if (request.getWireBody() != null) {
                 out.setWireBody(json);
             }
@@ -251,6 +242,48 @@ public class OpenAiWireAdapter implements LlmProviderAdapter {
         } catch (Exception e) {
             throw ProviderErrorClassifier.classify(id, e);
         }
+    }
+
+    /** {@code /images/edits}: the caller's multipart forwarded as is (model part replaced), the answer kept as the wire body. */
+    @Override
+    public com.llmate.model.LlmImageResponse editImage(com.llmate.model.LlmImageEditRequest request) {
+        if (request.getWire() == null) {
+            throw new UnsupportedOperationException("Provider '" + id + "' forwards image edits raw: the request needs its multipart body.");
+        }
+        try {
+            var r = passthrough(request.getWire());
+            Map<String, Object> json = OpenAiWireMapper.JSON.readValue(r.body(), Map.class);
+            var out = new com.llmate.model.LlmImageResponse(id, request.getModel(), generatedImages(json), createdAt(json));
+            out.setWireBody(json);
+            return out;
+        } catch (LlmException e) {
+            throw e;
+        } catch (Exception e) {
+            throw ProviderErrorClassifier.classify(id, e);
+        }
+    }
+
+    /** {@code /images/variations}: the caller's multipart forwarded as is, as the edits (the path is on the wire request). */
+    @Override
+    public com.llmate.model.LlmImageResponse varyImage(com.llmate.model.LlmImageEditRequest request) {
+        return editImage(request);
+    }
+
+    private static java.util.List<com.llmate.model.LlmImageResponse.GeneratedImage> generatedImages(Map<String, Object> json) {
+        java.util.List<com.llmate.model.LlmImageResponse.GeneratedImage> images = new java.util.ArrayList<>();
+        if (json.get("data") instanceof java.util.List<?> data) {
+            for (Object o : data) {
+                if (o instanceof Map<?, ?> m) {
+                    images.add(new com.llmate.model.LlmImageResponse.GeneratedImage((String) m.get("url"),
+                            (String) m.get("b64_json"), (String) m.get("revised_prompt")));
+                }
+            }
+        }
+        return images;
+    }
+
+    private static java.time.Instant createdAt(Map<String, Object> json) {
+        return json.get("created") instanceof Number n ? java.time.Instant.ofEpochSecond(n.longValue()) : null;
     }
 
     private static void putIfSet(Map<String, Object> b, String k, Object v) {

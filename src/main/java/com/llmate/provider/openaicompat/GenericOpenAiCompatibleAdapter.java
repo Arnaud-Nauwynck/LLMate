@@ -22,6 +22,8 @@ public class GenericOpenAiCompatibleAdapter extends OpenAiCompatibleProviderAdap
   /** Azure only: images are served on {@code /openai/deployments/{model}/images/generations}. */
   private final org.springframework.ai.openai.OpenAiImageModel imageModel;
   private final String deploymentModel;
+  /** True for an {@code azure-openai} deployment (the only compatible server with image edits here). */
+  private final boolean azure;
   /** Entra ID token source of an {@code azure-openai} deployment that authenticates with Entra; else null. */
   private final AzureEntraTokenSource entra;
   /** Audio translation and transcription over the deployment's own endpoint (Azure layout for {@code azure-openai}). */
@@ -47,6 +49,7 @@ public class GenericOpenAiCompatibleAdapter extends OpenAiCompatibleProviderAdap
     this.apiKey = d.apiKey();
     this.imageModel = azure ? azureImageModel(d, httpTimeout) : null;
     this.deploymentModel = d.model();
+    this.azure = azure;
     this.detailWire = new com.llmate.provider.openaiwire.OpenAiWireAdapter(d, httpTimeout, azure);
     this.entra = azure && AzureEntraTokenSource.isEntra(d) ? AzureEntraTokenSource.forDeployment(d) : null;
     this.audio = azure
@@ -55,6 +58,36 @@ public class GenericOpenAiCompatibleAdapter extends OpenAiCompatibleProviderAdap
         : new com.llmate.provider.openai.OpenAiAudioTranslator(
             d.baseUrl() == null || d.baseUrl().isBlank() ? "https://api.openai.com/v1" : d.baseUrl(), d.apiKey(),
             httpTimeout, d.id());
+  }
+
+  /** Azure image edits ({@code /openai/deployments/{model}/images/edits}); other compatible servers do not advertise them. */
+  @Override
+  public com.llmate.model.LlmImageResponse editImage(com.llmate.model.LlmImageEditRequest request) {
+    if (!azure) {
+      return super.editImage(request);
+    }
+    try {
+      return audio.edit(request);
+    } catch (com.llmate.exception.LlmException ex) {
+      throw ex;
+    } catch (Exception ex) {
+      throw mapException(ex);
+    }
+  }
+
+  /** Azure image variations ({@code /openai/deployments/{model}/images/variations}); other compatible servers do not advertise them. */
+  @Override
+  public com.llmate.model.LlmImageResponse varyImage(com.llmate.model.LlmImageEditRequest request) {
+    if (!azure) {
+      return super.varyImage(request);
+    }
+    try {
+      return audio.vary(request);
+    } catch (com.llmate.exception.LlmException ex) {
+      throw ex;
+    } catch (Exception ex) {
+      throw mapException(ex);
+    }
   }
 
   private static org.springframework.ai.openai.OpenAiImageModel azureImageModel(Deployment d, java.time.Duration httpTimeout) {
@@ -201,6 +234,7 @@ public class GenericOpenAiCompatibleAdapter extends OpenAiCompatibleProviderAdap
     if (imageModel == null) {
       return super.generateImage(request);
     }
+    com.llmate.provider.openai.OpenAiProviderAdapter.refuseWireOnlyImageFields(request);
     try {
       var options = com.llmate.provider.openai.OpenAiProviderAdapter.imageOptions(request, deploymentModel);
       var response = imageModel.call(new org.springframework.ai.image.ImagePrompt(request.getPrompt(), options));

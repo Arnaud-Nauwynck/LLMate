@@ -115,11 +115,13 @@ class OpenAiWirePassthroughTest {
         wire.put("prompt", "a cat");
         wire.put("background", "transparent");
         wire.put("moderation", "low");
+        wire.put("partial_images", 2);
+        wire.put("svg", true);
         var req = new com.llmate.model.LlmImageRequest(null, "a cat", "gpt-image-1", 1, null, null, null, java.util.Map.of(), wire);
 
         var r = adapter().generateImage(req);
 
-        assertThat(seen.get()).startsWith("/v1/images/generations").contains("\"background\":\"transparent\"", "\"model\":\"gpt-image-1\"")
+        assertThat(seen.get()).startsWith("/v1/images/generations").contains("\"background\":\"transparent\"", "\"model\":\"gpt-image-1\"", "\"partial_images\":2", "\"svg\":true")
                 .doesNotContain("group");
         assertThat(r.getWireBody()).containsKey("usage");
         assertThat(r.getImages()).hasSize(1);

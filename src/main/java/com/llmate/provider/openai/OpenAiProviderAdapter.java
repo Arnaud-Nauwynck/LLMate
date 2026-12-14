@@ -26,6 +26,7 @@ import reactor.core.publisher.Flux;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 
@@ -64,6 +65,8 @@ public class OpenAiProviderAdapter implements LlmProviderAdapter {
     private final java.util.Optional<org.springframework.ai.openai.OpenAiAudioTranscriptionModel> transcriptionModel;
     /** Multipart audio client: translation on the global adapter (with its transcription model); transcription and translation on deployments. */
     private final OpenAiAudioTranslator translator;
+    /** Multipart image edits ({@code /images/edits}); Spring AI has no edit call. Null without an API base URL. */
+    private final OpenAiAudioTranslator imageEdits;
     private final java.util.Optional<org.springframework.ai.openai.OpenAiAudioSpeechModel> speechModel;
     private final java.util.Optional<org.springframework.ai.openai.OpenAiModerationModel> moderationModel;
     /**
@@ -71,6 +74,8 @@ public class OpenAiProviderAdapter implements LlmProviderAdapter {
      * requests go to /chat/completions as JSON, which carries it (the other requests stay on Spring AI).
      */
     private final OpenAiWireAdapter detailWire;
+    /** True for a model-list deployment: images go through the raw client ({@link #imageEdits}), there is no Spring AI image model. */
+    private final boolean deployment;
 
     private final String id;
     private String probeBaseUrl;
@@ -79,7 +84,10 @@ public class OpenAiProviderAdapter implements LlmProviderAdapter {
     private String globalKey;
     private String probeKey;
 
-    /** One deployment of a model group: own key / base URL, chat, embeddings, transcription / translation, moderation (no image / speech). */
+    /**
+     * One deployment of a model group: own key / base URL, chat, embeddings, transcription / translation, moderation, and
+     * image generation / edits / variations through the raw multipart client (no speech).
+     */
     public OpenAiProviderAdapter(com.llmate.routing.Deployment d) {
         this(d, null);
     }
@@ -87,6 +95,7 @@ public class OpenAiProviderAdapter implements LlmProviderAdapter {
     /** As above; {@code httpTimeout} (nullable) is the hard timeout of the SDK client (closes the connection). */
     public OpenAiProviderAdapter(com.llmate.routing.Deployment d, java.time.Duration httpTimeout) {
         this.id = d.id();
+        this.deployment = true;
         this.probeBaseUrl = d.baseUrl();
         this.probeKey = d.apiKey();
         var chatOpts = OpenAiChatOptions.builder().baseUrl(d.baseUrl()).apiKey(d.apiKey()).maxRetries(0)
@@ -103,6 +112,7 @@ public class OpenAiProviderAdapter implements LlmProviderAdapter {
         // audio over the deployment's own base URL / key (LiteLLM sends model-list audio calls to the entry's api_base)
         this.translator = new OpenAiAudioTranslator(d.baseUrl() == null || d.baseUrl().isBlank()
                 ? "https://api.openai.com/v1" : d.baseUrl(), d.apiKey(), httpTimeout, d.id());
+        this.imageEdits = translator;
         this.speechModel = java.util.Optional.empty();
         this.moderationModel = java.util.Optional.empty();
         this.detailWire = new OpenAiWireAdapter(new Deployment(d.id(), d.group(), d.providerType(), d.model(), d.apiKey(),
@@ -158,12 +168,14 @@ public class OpenAiProviderAdapter implements LlmProviderAdapter {
             @org.springframework.beans.factory.annotation.Value("${spring.ai.openai.base-url:https://api.openai.com}") String baseUrl,
             @org.springframework.beans.factory.annotation.Value("${spring.ai.openai.api-key:}") String apiKey) {
         this.id = "openai";
+        this.deployment = false;
         this.chatModel = chatModel;
         this.embeddingModel = embeddingModel;
         this.imageModel = imageModel;
         this.transcriptionModel = transcriptionModel;
         this.translator = transcriptionModel.isPresent() && baseUrl != null
                 ? new OpenAiAudioTranslator(baseUrl, apiKey, null) : null;
+        this.imageEdits = baseUrl != null ? new OpenAiAudioTranslator(baseUrl, apiKey, null) : null;
         this.speechModel = speechModel;
         this.moderationModel = moderationModel;
         this.globalBaseUrl = baseUrl;
@@ -193,8 +205,9 @@ public class OpenAiProviderAdapter implements LlmProviderAdapter {
                 LlmCapability.VISION,
                 LlmCapability.JSON_MODE,
                 LlmCapability.MULTIMODAL);
-        // only what is actually wired (a model-list deployment has no image / audio / moderation models)
-        if (imageModel.isPresent()) {
+        // only what is actually wired (a model-list deployment has no Spring AI image / audio / moderation models;
+        // its images go through the raw client, LLMate_work-wyi.1)
+        if (imageModel.isPresent() || deployment) {
             caps.add(LlmCapability.IMAGE_GENERATION);
         }
         if (transcriptionModel.isPresent() || translator != null) {
@@ -348,10 +361,49 @@ public class OpenAiProviderAdapter implements LlmProviderAdapter {
         return b.build();
     }
 
+    /** Image fields that only a wire deployment can produce; the Spring AI path refuses them rather than drop them. */
+    static final List<String> WIRE_ONLY_IMAGE_FIELDS = List.of("complexity", "frame_count", "frame_duration_ms", "svg");
+
+    /**
+     * Refuses (400) the image fields the Spring AI path cannot produce: {@code partial_images} above 0 (streamed partial
+     * images) and the {@link #WIRE_ONLY_IMAGE_FIELDS}, unless they are off. The caller's whole body is checked, as these
+     * fields are not in {@code options}. A wire deployment forwards them raw and never reaches this check.
+     */
+    public static void refuseWireOnlyImageFields(LlmImageRequest request) {
+        Map<String, Object> f = request.getWireBody() != null ? request.getWireBody() : request.getOptions();
+        if (f == null) {
+            return;
+        }
+        if (f.get("partial_images") instanceof Number n && n.intValue() > 0) {
+            throw wireOnlyImageField("partial_images");
+        }
+        for (String k : WIRE_ONLY_IMAGE_FIELDS) {
+            if (f.get(k) != null && !Boolean.FALSE.equals(f.get(k))) {
+                throw wireOnlyImageField(k);
+            }
+        }
+    }
+
+    private static com.llmate.exception.LlmException wireOnlyImageField(String field) {
+        return new com.llmate.exception.LlmException(com.llmate.exception.LlmErrorCode.LLM_BAD_REQUEST,
+                "'" + field + "' on image generation needs an openai-passthrough deployment");
+    }
+
     @Override
     public LlmImageResponse generateImage(LlmImageRequest request) {
-        if (imageModel.isEmpty()) {
+        if (imageModel.isEmpty() && !deployment) {
             throw new UnsupportedOperationException("OpenAI image generation is not configured");
+        }
+        refuseWireOnlyImageFields(request);
+        if (imageEdits != null) {
+            // a raw call: the Spring AI image model drops the upstream usage, which token pricing needs (LLMate_work-zx8)
+            try {
+                return imageEdits.generate(request, "dall-e-3");
+            } catch (LlmException ex) {
+                throw ex;
+            } catch (Exception ex) {
+                throw mapException(providerId(), ex);
+            }
         }
         try {
             var options = imageOptions(request, "dall-e-3");
@@ -366,6 +418,36 @@ public class OpenAiProviderAdapter implements LlmProviderAdapter {
                     .toList();
 
             return new LlmImageResponse(providerId(), request.getModel(), images, java.time.Instant.now());
+        } catch (Exception ex) {
+            throw mapException(providerId(), ex);
+        }
+    }
+
+    /** Image edits ({@code /images/edits}): the multipart call of {@link OpenAiAudioTranslator#edit}. */
+    @Override
+    public LlmImageResponse editImage(LlmImageEditRequest request) {
+        if (imageEdits == null) {
+            throw new UnsupportedOperationException("OpenAI image edits are not configured");
+        }
+        try {
+            return imageEdits.edit(request);
+        } catch (LlmException ex) {
+            throw ex;
+        } catch (Exception ex) {
+            throw mapException(providerId(), ex);
+        }
+    }
+
+    /** Image variations ({@code /images/variations}): the multipart call of {@link OpenAiAudioTranslator#vary}. */
+    @Override
+    public LlmImageResponse varyImage(LlmImageEditRequest request) {
+        if (imageEdits == null) {
+            throw new UnsupportedOperationException("OpenAI image variations are not configured");
+        }
+        try {
+            return imageEdits.vary(request);
+        } catch (LlmException ex) {
+            throw ex;
         } catch (Exception ex) {
             throw mapException(providerId(), ex);
         }

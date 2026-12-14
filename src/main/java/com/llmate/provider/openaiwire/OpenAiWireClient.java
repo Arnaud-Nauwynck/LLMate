@@ -142,11 +142,15 @@ final class OpenAiWireClient {
         if (status == 429) {
             return new LlmRateLimitException(full, retryAfter, null).withUpstreamBody(body);
         }
-        if (status == 401 || status == 403) {
+        // 403 is PERMISSION_DENIED on every adapter (LlmFailureKind.fromStatus), not AUTHENTICATION
+        if (status == 401) {
             return new LlmAuthException(full).withUpstreamBody(body);
         }
+        // the body markers (context window, content policy) refine the status kind, as on the SDK adapters
+        LlmFailureKind kind = com.llmate.provider.ProviderErrorClassifier.refine(status,
+                (body == null ? "" : body).toLowerCase(java.util.Locale.ROOT));
         return new LlmProviderException(provider, "HTTP " + status + ": " + msg, status,
-                LlmFailureKind.fromStatus(status), retryAfter, null).withUpstreamBody(body);
+                kind, retryAfter, null).withUpstreamBody(body);
     }
 
     /** {@code error.message} of an OpenAI error body, or the (shortened) body itself. */

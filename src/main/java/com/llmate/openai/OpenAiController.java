@@ -282,10 +282,20 @@ public class OpenAiController {
                 ch.put("index", c.getIndex());
                 ch.put("message", msg);
                 ch.put("finish_reason", finishReason(c.getFinishReason(), calls));
+                if (c.getLogprobs() != null) {
+                    ch.put("logprobs", c.getLogprobs());
+                }
                 choices.add(ch);
             }
         }
         m.put("choices", choices);
+        // only when the upstream sent them (LLMate_work-ykx)
+        if (r.getSystemFingerprint() != null) {
+            m.put("system_fingerprint", r.getSystemFingerprint());
+        }
+        if (r.getServiceTier() != null) {
+            m.put("service_tier", r.getServiceTier());
+        }
         if (r.getUsage() != null) {
             m.put("usage", usage(r.getUsage()));
         }

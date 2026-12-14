@@ -180,7 +180,7 @@ final class TargetPreparation {
         contextWindow.check(routed, target.resolvedProvider(), target.resolvedModel(),
                 router.deployments().maxInputTokensOf(target));
         return affinityHeader(forwardClientHeaders(fileIds(customTools(allowedToolsChoice(
-                toolChoiceSupport(openAiOnlyOptions(capabilityCheck(routed, target), target), target), target), target),
+                toolChoiceSupport(fileParts(openAiOnlyOptions(capabilityCheck(routed, target), target), target), target), target), target),
                 target), target), target);
     }
 
@@ -327,6 +327,46 @@ final class TargetPreparation {
                         + String.join(", ", new java.util.TreeSet<>(CUSTOM_TOOL_PROVIDER_TYPES)) + " deployments, got "
                         + (type == null ? target.resolvedProvider() : type)
                         + ". Send the file inline as file_data, or set drop-params to drop these parts.",
+                400, com.llmate.exception.LlmFailureKind.UNSUPPORTED_PARAMS, null, null);
+    }
+
+    /** Provider types whose adapters send only image media of a file part; a document is dropped silently there. */
+    static final Set<String> FILE_PARTS_NOT_FORWARDED_TYPES = Set.of("ollama", "mistral");
+
+    /** An inline file part the native adapter cannot send: not an image (Spring AI maps only image media on these). */
+    static boolean documentPart(Map<String, Object> f) {
+        if (com.llmate.model.LlmMessage.isFileIdPart(f)) {
+            return false; // refused by fileIds
+        }
+        var media = com.llmate.provider.OpenAiChatSupport.fileMedia(f);
+        return media == null || !"image".equals(media.getMimeType().getType());
+    }
+
+    /**
+     * Inline document parts (PDF and other non-image {@code file} parts) sent to Ollama or Mistral are lost in the Spring
+     * AI mapping: dropped with drop-params, else 400 {@code UNSUPPORTED_PARAMS}. Images and other targets are unchanged.
+     */
+    LlmChatRequest fileParts(LlmChatRequest routed, ProviderResolution target) {
+        if (routed.getMessages() == null || routed.getMessages().stream().noneMatch(com.llmate.model.LlmMessage::hasFiles)) {
+            return routed;
+        }
+        String type = router.deployments().deploymentOf(target).map(com.llmate.routing.Deployment::providerType)
+                .orElse(target.resolvedProvider());
+        if (type == null || !FILE_PARTS_NOT_FORWARDED_TYPES.contains(type.toLowerCase(java.util.Locale.ROOT))) {
+            return routed;
+        }
+        if (routed.getMessages().stream().noneMatch(m -> m.hasFiles() && m.getFiles().stream().anyMatch(TargetPreparation::documentPart))) {
+            return routed;
+        }
+        if (dropsParams(target)) {
+            log.debug("drop-params on {}: dropping document file parts", target.describe());
+            routed.setMessages(routed.getMessages().stream().map(m -> !m.hasFiles() ? m : m.toBuilder()
+                    .files(m.getFiles().stream().filter(f -> !documentPart(f)).toList()).build()).toList());
+            return routed;
+        }
+        throw new com.llmate.exception.LlmProviderException(target.resolvedProvider(),
+                "HTTP 400: document file parts (PDF or other non-image files) are not sent to " + type
+                        + ", which takes images only. Remove these parts, or set drop-params to drop them.",
                 400, com.llmate.exception.LlmFailureKind.UNSUPPORTED_PARAMS, null, null);
     }
 

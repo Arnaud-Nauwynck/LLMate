@@ -7,13 +7,13 @@ import com.llmate.exception.LlmProviderException;
 import com.llmate.exception.LlmRateLimitException;
 import com.llmate.model.*;
 import com.llmate.provider.LlmProviderAdapter;
+import com.llmate.provider.openaiwire.OpenAiWireAdapter;
+import com.llmate.routing.Deployment;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
-import org.springframework.ai.chat.messages.AssistantMessage;
 import org.springframework.ai.chat.messages.Message;
 import org.springframework.ai.chat.messages.SystemMessage;
 import org.springframework.ai.chat.messages.UserMessage;
-import org.springframework.ai.chat.model.ChatResponse;
 import org.springframework.ai.chat.prompt.Prompt;
 import org.springframework.ai.embedding.EmbeddingRequest;
 import org.springframework.ai.openai.OpenAiChatModel;
@@ -24,7 +24,6 @@ import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.stereotype.Component;
 import reactor.core.publisher.Flux;
 
-import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Set;
@@ -67,6 +66,11 @@ public class OpenAiProviderAdapter implements LlmProviderAdapter {
     private final OpenAiAudioTranslator translator;
     private final java.util.Optional<org.springframework.ai.openai.OpenAiAudioSpeechModel> speechModel;
     private final java.util.Optional<org.springframework.ai.openai.OpenAiModerationModel> moderationModel;
+    /**
+     * Raw wire client for the requests that set image_url.detail: Spring AI's message model has no detail, so those
+     * requests go to /chat/completions as JSON, which carries it (the other requests stay on Spring AI).
+     */
+    private final OpenAiWireAdapter detailWire;
 
     private final String id;
     private String probeBaseUrl;
@@ -101,6 +105,9 @@ public class OpenAiProviderAdapter implements LlmProviderAdapter {
                 ? "https://api.openai.com/v1" : d.baseUrl(), d.apiKey(), httpTimeout, d.id());
         this.speechModel = java.util.Optional.empty();
         this.moderationModel = java.util.Optional.empty();
+        this.detailWire = new OpenAiWireAdapter(new Deployment(d.id(), d.group(), d.providerType(), d.model(), d.apiKey(),
+                wireBase(d.baseUrl()), d.weight(), d.order(), d.maxParallelRequests(), d.rpm(), d.tpm(), d.cooldownTime(),
+                d.tags(), d.options()), httpTimeout);
         log.info("LLMate >> OpenAI deployment {} ready -> {}", id, d.baseUrl());
     }
 
@@ -161,6 +168,8 @@ public class OpenAiProviderAdapter implements LlmProviderAdapter {
         this.moderationModel = moderationModel;
         this.globalBaseUrl = baseUrl;
         this.globalKey = apiKey;
+        this.detailWire = new OpenAiWireAdapter(new Deployment("openai", null, "openai", null, apiKey, wireBase(baseUrl), 1),
+                null);
         log.info("LLMate >> OpenAI provider ready");
     }
 
@@ -202,22 +211,45 @@ public class OpenAiProviderAdapter implements LlmProviderAdapter {
 
     // ── Chat ──────────────────────────────────────────────────
 
+    /** The wire base URL: the host plus {@code /v1} (Spring AI's global base URL is the bare host). */
+    static String wireBase(String baseUrl) {
+        String base = baseUrl == null || baseUrl.isBlank() ? "https://api.openai.com" : baseUrl;
+        base = base.endsWith("/") ? base.substring(0, base.length() - 1) : base;
+        return base.endsWith("/v1") ? base : base + "/v1";
+    }
+
+    /** True when a message sets image_url.detail on one of its images. */
+    public static boolean hasImageDetail(LlmChatRequest request) {
+        return request.getMessages().stream().anyMatch(m -> m.getImageDetails() != null
+                && m.getImageDetails().stream().anyMatch(java.util.Objects::nonNull));
+    }
+
+    /** True when the request asks for logprobs, which Spring AI does not return (see {@link #detailWire}). */
+    static boolean wantsLogprobs(LlmChatRequest request) {
+        return request.getProviderOptions() != null && Boolean.TRUE.equals(request.getProviderOptions().get("logprobs"));
+    }
+
+    /** Requests the Spring AI model cannot serve in full go to the wire client. */
+    static boolean needsWire(LlmChatRequest request) {
+        return hasImageDetail(request) || wantsLogprobs(request);
+    }
+
     @Override
     public LlmChatResponse chat(LlmChatRequest request) {
         log.debug("OpenAI > chat model={} messages={}", request.getModel(), request.getMessages().size());
-        try {
-            ChatResponse response = chatModel.call(buildPrompt(request));
-            LlmChatResponse result = mapResponse(request, response);
-            log.debug("OpenAI [OK] chat tokens={}", result.getUsage().getTotalTokens());
-            return result;
-        } catch (Exception ex) {
-            throw mapException(providerId(), ex);
-        }
+        // Spring AI's ChatCompletion drops system_fingerprint and service_tier (LLMate_work-ykx), so the answer comes from
+        // the wire client, which returns them and keeps the upstream usage. Streams stay on Spring AI (see chatStream).
+        LlmChatResponse result = detailWire.chat(request);
+        log.debug("OpenAI [OK] chat tokens={}", result.getUsage() == null ? null : result.getUsage().getTotalTokens());
+        return result;
     }
 
     @Override
     public Flux<LlmStreamChunk> chatStream(LlmChatRequest request) {
         log.debug("OpenAI > stream model={}", request.getModel());
+        if (needsWire(request)) {
+            return detailWire.chatStream(request);
+        }
         String streamId = UUID.randomUUID().toString();
 
         return chatModel.stream(buildPrompt(request))
@@ -581,31 +613,6 @@ public class OpenAiProviderAdapter implements LlmProviderAdapter {
                   .jsonSchema(req.getResponseSchema()).build());
         com.llmate.provider.OpenAiChatSupport.applyTools(opts, req);
     return new Prompt(msgs, opts.build());
-    }
-
-    private LlmChatResponse mapResponse(LlmChatRequest req, ChatResponse spring) {
-        String content = "";
-        String finishReason = "stop";
-        if (spring.getResult() != null && spring.getResult().getOutput() != null) {
-            content = spring.getResult().getOutput().getText();
-            if (content == null)
-                content = "";
-            if (spring.getResult().getMetadata() != null
-                    && spring.getResult().getMetadata().getFinishReason() != null) {
-                finishReason = spring.getResult().getMetadata().getFinishReason().toLowerCase(java.util.Locale.ROOT);
-            }
-        }
-        LlmUsage usage = LlmUsage.empty();
-        if (spring.getMetadata() != null && spring.getMetadata().getUsage() != null) {
-            var u = spring.getMetadata().getUsage();
-            int p = u.getPromptTokens() != null ? u.getPromptTokens().intValue() : 0;
-            int c = u.getTotalTokens() != null ? u.getCompletionTokens().intValue() : 0;
-            usage = com.llmate.provider.UsageDetails.apply(LlmUsage.of(p, c), u);
-        }
-        return new LlmChatResponse(UUID.randomUUID().toString(), providerId(), req.getModel(),
-                spring.getResults().size() > 1 ? com.llmate.provider.OpenAiChatSupport.choices(spring)
-                : List.of(new LlmChoice(0, com.llmate.provider.OpenAiChatSupport.assistant(spring, content), finishReason)),
-                usage, Instant.now());
     }
 
     private LlmException mapException(String provider, Throwable ex) {

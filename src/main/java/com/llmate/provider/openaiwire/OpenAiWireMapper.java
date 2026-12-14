@@ -229,11 +229,15 @@ public final class OpenAiWireMapper {
                 }
             }
             String finish = str(choice.get("finish_reason"));
-            choices.add(new LlmChoice(i++, m, finish == null ? "stop" : finish));
+            Map<String, Object> logprobs = choice.get("logprobs") instanceof Map<?, ?> lp ? map(lp) : null;
+            choices.add(new LlmChoice(i++, m, finish == null ? "stop" : finish, logprobs));
         }
         String model = json.get("model") instanceof String s ? s : requestedModel;
         String id = json.get("id") instanceof String s ? s : UUID.randomUUID().toString();
-        return new LlmChatResponse(id, providerId, model, choices, usage(map(json.get("usage"))), Instant.now());
+        return LlmChatResponse.builder().id(id).provider(providerId).model(model).choices(choices)
+                .usage(usage(map(json.get("usage")))).createdAt(Instant.now())
+                .systemFingerprint(str(json.get("system_fingerprint"))).serviceTier(str(json.get("service_tier")))
+                .build();
     }
 
     /** One {@code chat.completion.chunk} event. Usage-only events (no choices) carry just the usage. */

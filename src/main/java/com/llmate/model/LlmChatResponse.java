@@ -48,13 +48,17 @@ public class LlmChatResponse {
     private Double semanticSimilarity;
     /** The upstream {@code chat.completion} body as received, set by a wire deployment for a request carrying a wire body; null otherwise. */
     private java.util.Map<String, Object> wireBody;
+    /** Upstream {@code system_fingerprint} of the chat.completion when the provider returned one; null otherwise. */
+    private String systemFingerprint;
+    /** Upstream {@code service_tier} of the chat.completion when the provider returned one; null otherwise. */
+    private String serviceTier;
 
     public LlmChatResponse(String id, String provider, String model, List<LlmChoice> choices, LlmUsage usage,
             Instant createdAt, String servedBy, int fallbackDepth, int retries, List<String> attempted, Double cost,
             String modelGroup, Long durationMs, boolean cacheHit, String cacheKey,
             List<java.util.Map<String, String>> candidates, String strategy, Double savings, Double semanticSimilarity) {
         this(id, provider, model, choices, usage, createdAt, servedBy, fallbackDepth, retries, attempted, cost,
-                modelGroup, durationMs, cacheHit, cacheKey, candidates, strategy, savings, semanticSimilarity, null);
+                modelGroup, durationMs, cacheHit, cacheKey, candidates, strategy, savings, semanticSimilarity, null, null, null);
     }
 
     public LlmChatResponse(String id, String provider, String model, List<LlmChoice> choices, LlmUsage usage,
@@ -62,12 +66,12 @@ public class LlmChatResponse {
             String modelGroup, Long durationMs, boolean cacheHit, String cacheKey,
             List<java.util.Map<String, String>> candidates, String strategy, Double savings) {
         this(id, provider, model, choices, usage, createdAt, servedBy, fallbackDepth, retries, attempted, cost,
-                modelGroup, durationMs, cacheHit, cacheKey, candidates, strategy, savings, null);
+                modelGroup, durationMs, cacheHit, cacheKey, candidates, strategy, savings, null, null, null, null);
     }
 
     public LlmChatResponse(String id, String provider, String model, List<LlmChoice> choices,
             LlmUsage usage, Instant createdAt) {
-        this(id, provider, model, choices, usage, createdAt, null, 0, 0, null, null, null, null, false, null, null, null);
+        this(id, provider, model, choices, usage, createdAt, null, 0, 0, null, null, null, null, false, null, null, null, null, null, null, null, null);
     }
 
     public LlmChatResponse(String id, String provider, String model, List<LlmChoice> choices, LlmUsage usage,
@@ -75,13 +79,14 @@ public class LlmChatResponse {
             String modelGroup, Long durationMs, boolean cacheHit, String cacheKey,
             List<java.util.Map<String, String>> candidates, String strategy) {
         this(id, provider, model, choices, usage, createdAt, servedBy, fallbackDepth, retries, attempted, cost,
-                modelGroup, durationMs, cacheHit, cacheKey, candidates, strategy, null);
+                modelGroup, durationMs, cacheHit, cacheKey, candidates, strategy, null, null, null, null, null);
     }
 
     /** Shallow copy (choices / usage shared: treated as immutable once built). */
     public LlmChatResponse copy() {
         return new LlmChatResponse(id, provider, model, choices, usage, createdAt, servedBy, fallbackDepth, retries,
-                attempted, cost, modelGroup, durationMs, cacheHit, cacheKey, candidates, strategy, savings, semanticSimilarity, wireBody);
+                attempted, cost, modelGroup, durationMs, cacheHit, cacheKey, candidates, strategy, savings, semanticSimilarity, wireBody,
+                systemFingerprint, serviceTier);
     }
 
     public String firstContent() {

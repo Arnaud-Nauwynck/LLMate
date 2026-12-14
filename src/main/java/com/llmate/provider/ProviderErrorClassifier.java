@@ -143,7 +143,7 @@ public final class ProviderErrorClassifier {
     }
 
     /** Refines the status-derived kind with markers found in the provider's message / body. */
-    static LlmFailureKind refine(int status, String lower) {
+    public static LlmFailureKind refine(int status, String lower) {
         if (lower.contains("context_length_exceeded") || lower.contains("maximum context length")
                 || lower.contains("context window") || lower.contains("prompt is too long")
                 || lower.contains("too many tokens") && status == 400) {

@@ -26,6 +26,11 @@ public class GenericOpenAiCompatibleAdapter extends OpenAiCompatibleProviderAdap
   private final AzureEntraTokenSource entra;
   /** Audio translation and transcription over the deployment's own endpoint (Azure layout for {@code azure-openai}). */
   private final com.llmate.provider.openai.OpenAiAudioTranslator audio;
+  /**
+   * Raw wire client for the requests that set image_url.detail (LLMate_work-2z8): Spring AI's message model has no
+   * detail, so those requests go to /chat/completions as JSON, which carries it. Other requests stay on Spring AI.
+   */
+  private final com.llmate.provider.openaiwire.OpenAiWireAdapter detailWire;
 
   public GenericOpenAiCompatibleAdapter(Deployment d) {
     this(d, null);
@@ -42,6 +47,7 @@ public class GenericOpenAiCompatibleAdapter extends OpenAiCompatibleProviderAdap
     this.apiKey = d.apiKey();
     this.imageModel = azure ? azureImageModel(d, httpTimeout) : null;
     this.deploymentModel = d.model();
+    this.detailWire = new com.llmate.provider.openaiwire.OpenAiWireAdapter(d, httpTimeout, azure);
     this.entra = azure && AzureEntraTokenSource.isEntra(d) ? AzureEntraTokenSource.forDeployment(d) : null;
     this.audio = azure
         ? com.llmate.provider.openai.OpenAiAudioTranslator.azure(d.baseUrl(), d.apiKey(), httpTimeout, d.id(), d.model(),
@@ -102,6 +108,23 @@ public class GenericOpenAiCompatibleAdapter extends OpenAiCompatibleProviderAdap
         bearer(d, azure, opts::credential);
       }
     };
+  }
+
+  /** Requests that set image_url.detail go through the wire client (Spring AI drops it); the rest stay on Spring AI. */
+  @Override
+  public com.llmate.model.LlmChatResponse chat(com.llmate.model.LlmChatRequest request) {
+    if (com.llmate.provider.openai.OpenAiProviderAdapter.hasImageDetail(request)) {
+      return detailWire.chat(request);
+    }
+    return super.chat(request);
+  }
+
+  @Override
+  public reactor.core.publisher.Flux<com.llmate.model.LlmStreamChunk> chatStream(com.llmate.model.LlmChatRequest request) {
+    if (com.llmate.provider.openai.OpenAiProviderAdapter.hasImageDetail(request)) {
+      return detailWire.chatStream(request);
+    }
+    return super.chatStream(request);
   }
 
   /** Health probe: {@code GET {base-url}/models} (see {@link com.llmate.provider.ModelsProbe}). */

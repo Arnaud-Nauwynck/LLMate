@@ -170,6 +170,9 @@ public class OpenAiController {
             if (c.getReasoningDelta() != null && !c.getReasoningDelta().isEmpty()) {
                 delta.put("reasoning_content", c.getReasoningDelta());
             }
+            if (c.getAudioDelta() != null && !c.getAudioDelta().isEmpty()) {
+                delta.put("audio", c.getAudioDelta());
+            }
             if (c.getToolCalls() != null && !c.getToolCalls().isEmpty()) {
                 sawTools[0] = true;
                 List<Map<String, Object>> tcs = new ArrayList<>();

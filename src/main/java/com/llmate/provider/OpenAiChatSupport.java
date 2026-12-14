@@ -231,6 +231,19 @@ public final class OpenAiChatSupport {
     }
 
     /**
+     * True when the request asks for audio output ({@code modalities} with {@code audio}, or an {@code audio} option).
+     * Spring AI's streamed responses drop the audio frames, so a streamed audio answer goes through the wire client.
+     */
+    public static boolean audioOutputRequested(LlmChatRequest req) {
+        java.util.Map<String, Object> o = req.getProviderOptions();
+        if (o == null) {
+            return false;
+        }
+        return o.get("audio") != null
+                || (o.get("modalities") instanceof List<?> l && l.stream().anyMatch(v -> "audio".equals(String.valueOf(v))));
+    }
+
+    /**
      * {@code modalities} and {@code audio} ({@code voice}, {@code format}) of an audio answer. Spring AI reads the clip
      * back only when they are set as its options, which know a fixed list of voices and formats; any other value is sent
      * as extra body (the call goes through, the clip is not returned).

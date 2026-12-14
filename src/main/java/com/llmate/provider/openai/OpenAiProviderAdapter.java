@@ -247,7 +247,8 @@ public class OpenAiProviderAdapter implements LlmProviderAdapter {
     @Override
     public Flux<LlmStreamChunk> chatStream(LlmChatRequest request) {
         log.debug("OpenAI > stream model={}", request.getModel());
-        if (needsWire(request)) {
+        // streamed audio frames only come through the wire client (Spring AI drops them)
+        if (needsWire(request) || com.llmate.provider.OpenAiChatSupport.audioOutputRequested(request)) {
             return detailWire.chatStream(request);
         }
         String streamId = UUID.randomUUID().toString();

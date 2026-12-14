@@ -121,7 +121,8 @@ public class GenericOpenAiCompatibleAdapter extends OpenAiCompatibleProviderAdap
 
   @Override
   public reactor.core.publisher.Flux<com.llmate.model.LlmStreamChunk> chatStream(com.llmate.model.LlmChatRequest request) {
-    if (com.llmate.provider.openai.OpenAiProviderAdapter.hasImageDetail(request)) {
+    if (com.llmate.provider.openai.OpenAiProviderAdapter.hasImageDetail(request)
+        || com.llmate.provider.OpenAiChatSupport.audioOutputRequested(request)) {
       return detailWire.chatStream(request);
     }
     return super.chatStream(request);

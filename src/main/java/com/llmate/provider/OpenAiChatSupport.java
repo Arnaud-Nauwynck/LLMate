@@ -299,7 +299,10 @@ public final class OpenAiChatSupport {
         }
         opts.toolCallbacks(callbacks);
         if (req.getToolChoice() != null) {
-            opts.toolChoice(req.getToolChoice());
+            // Spring AI reads a String (auto / none / required, or a JSON object) and silently drops any Map, so a named
+            // function goes as its JSON string; other shapes keep the previous handling.
+            Object choice = req.getToolChoice();
+            opts.toolChoice(choice instanceof Map<?, ?> && toolChoiceKind(choice) != null ? toJson(choice) : choice);
         }
         if (allStrict(req)) {
             opts.strict(true);

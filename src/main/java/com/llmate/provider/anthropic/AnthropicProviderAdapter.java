@@ -221,6 +221,11 @@ public class AnthropicProviderAdapter implements LlmProviderAdapter {
                 default -> com.anthropic.models.messages.ToolChoice.ofTool(choice.substring("function:".length()));
             });
         }
+        // OpenAI parallel_tool_calls:false maps to Anthropic's disable_parallel_tool_use (LiteLLM)
+        if (!callbacks.isEmpty() && req.getProviderOptions() != null
+                && Boolean.FALSE.equals(req.getProviderOptions().get("parallel_tool_calls"))) {
+            opts.disableParallelToolUse(true);
+        }
         if (req.getProviderOptions() != null && req.getProviderOptions().get("http_headers") instanceof java.util.Map<?, ?> m
                 && !m.isEmpty()) {
             java.util.Map<String, String> h = new java.util.LinkedHashMap<>();

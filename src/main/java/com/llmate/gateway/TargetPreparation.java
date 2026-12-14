@@ -180,7 +180,47 @@ final class TargetPreparation {
         contextWindow.check(routed, target.resolvedProvider(), target.resolvedModel(),
                 router.deployments().maxInputTokensOf(target));
         return affinityHeader(forwardClientHeaders(fileIds(customTools(allowedToolsChoice(
-                openAiOnlyOptions(capabilityCheck(routed, target), target), target), target), target), target), target);
+                toolChoiceSupport(openAiOnlyOptions(capabilityCheck(routed, target), target), target), target), target),
+                target), target), target);
+    }
+
+    /**
+     * {@code tool_choice} kinds a native upstream cannot enforce (LiteLLM drops or refuses these): Ollama's chat API has
+     * no tool choice, so anything but {@code auto} is lost; Mistral knows auto / any / none only, so a named function
+     * would widen to "some tool". {@code auto} is the default everywhere and always passes.
+     */
+    static boolean toolChoiceUnsupported(String providerType, Object choice) {
+        String kind = com.llmate.provider.OpenAiChatSupport.toolChoiceKind(choice);
+        if (kind == null || "auto".equals(kind) || providerType == null) {
+            return false;
+        }
+        return switch (providerType.toLowerCase(java.util.Locale.ROOT)) {
+            case "ollama" -> true;
+            case "mistral" -> kind.startsWith("function:");
+            default -> false;
+        };
+    }
+
+    /** Drops an unsupported {@code tool_choice} with drop-params, else 400 (see {@link #toolChoiceUnsupported}). */
+    LlmChatRequest toolChoiceSupport(LlmChatRequest routed, ProviderResolution target) {
+        if (routed.getToolChoice() == null) {
+            return routed;
+        }
+        String type = router.deployments().deploymentOf(target).map(com.llmate.routing.Deployment::providerType)
+                .orElse(target.resolvedProvider());
+        if (!toolChoiceUnsupported(type, routed.getToolChoice())) {
+            return routed;
+        }
+        if (dropsParams(target)) {
+            log.debug("drop-params on {}: dropping the unsupported tool_choice", target.describe());
+            routed.setToolChoice(null);
+            return routed;
+        }
+        throw new com.llmate.exception.LlmProviderException(target.resolvedProvider(),
+                "HTTP 400: tool_choice " + com.llmate.provider.OpenAiChatSupport.toolChoiceKind(routed.getToolChoice())
+                        + " is not supported by " + type + ". Use tool_choice 'auto' there, or set drop-params to drop the"
+                        + " tool_choice, which lets the model decide whether to call a tool.",
+                400, com.llmate.exception.LlmFailureKind.UNSUPPORTED_PARAMS, null, null);
     }
 
     /** OpenAI chat fields that only OpenAI-speaking targets send upstream (LiteLLM get_supported_openai_params). */

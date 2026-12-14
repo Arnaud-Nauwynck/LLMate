@@ -27,6 +27,10 @@ public class ResponseStore {
     public record Entry(Map<String, Object> response, List<Map<String, Object>> inputItems, List<Map<String, Object>> history) {
     }
 
+    /** One stored stream event: its SSE {@code event} name and the JSON {@code data} (carries {@code sequence_number}). */
+    public record Event(String event, String data) {
+    }
+
     static final Duration TTL = Duration.ofDays(30);
     private static final ObjectMapper MAPPER = new ObjectMapper();
 
@@ -49,6 +53,30 @@ public class ResponseStore {
         return "openai:response:" + id;
     }
 
+    private static String eventsKey(String id) {
+        return "openai:response:" + id + ":events";
+    }
+
+    /** Stores the events of a stored response in emission order, for the same TTL as the response. */
+    public void saveEvents(String id, List<Event> events) {
+        try {
+            store.set(eventsKey(id), MAPPER.writeValueAsString(events), TTL);
+        } catch (JsonProcessingException ex) {
+            throw new IllegalStateException(ex);
+        }
+    }
+
+    /** The stored events of {@code id} in order; empty when none were recorded (or they expired). */
+    public List<Event> events(String id) {
+        return store.get(eventsKey(id)).map(s -> {
+            try {
+                return MAPPER.readValue(s, new TypeReference<List<Event>>() { });
+            } catch (JsonProcessingException ex) {
+                throw new IllegalStateException(ex);
+            }
+        }).orElse(List.of());
+    }
+
     public void save(String id, Entry e) {
         try {
             store.set(key(id), MAPPER.writeValueAsString(e), TTL);
@@ -68,6 +96,7 @@ public class ResponseStore {
     }
 
     public boolean delete(String id) {
+        store.delete(eventsKey(id));
         return store.delete(key(id));
     }
 }

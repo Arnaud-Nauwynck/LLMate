@@ -21,6 +21,7 @@ import com.llmate.provider.ProviderRegistry;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import org.junit.jupiter.api.Test;
 import org.springframework.http.MediaType;
@@ -66,6 +67,10 @@ class ResponsesHostedToolsForwardTest {
     }
 
     private static MockMvc mvc(Wire w) {
+        return mvc(w, new ConversationStore());
+    }
+
+    private static MockMvc mvc(Wire w, ConversationStore conversations) {
         LlmateProperties props = new LlmateProperties();
         var e = new LlmateProperties.ModelEntry();
         e.setName("g");
@@ -81,7 +86,7 @@ class ResponsesHostedToolsForwardTest {
         LlmRouter router = new LlmRouter(registry, props, dr);
         var gateway = new com.llmate.gateway.LlmGateway(router, registry, List.of(), new com.llmate.memory.LlmChatMemoryService(),
                 props, new RetryPolicy(props), RoutingMetrics.none(), d -> { }, () -> 0.0);
-        var c = new OpenAiResponsesController(gateway, new ResponseStore(), new ConversationStore());
+        var c = new OpenAiResponsesController(gateway, new ResponseStore(), conversations);
         return MockMvcBuilders.standaloneSetup(c).setControllerAdvice(new OpenAiExceptionHandler()).build();
     }
 
@@ -133,6 +138,76 @@ class ResponsesHostedToolsForwardTest {
         assertThat(out).contains("event:response.created", "\"id\":\"resp_up2\"", "event:response.completed");
         assertThat(w.calls.get(0).stream()).isTrue();
         m.perform(get("/v1/responses/resp_up2")).andExpect(status().isOk());
+    }
+
+    @Test
+    void forwardedCallAppendsItsItemsToTheConversation() throws Exception {
+        Wire w = new Wire(Set.of(LlmCapability.PASSTHROUGH, LlmCapability.CHAT));
+        ConversationStore conversations = new ConversationStore();
+        String convId = conversations.create(Map.of(), List.of()).id();
+        MockMvc m = mvc(w, conversations);
+        var started = m.perform(post("/v1/responses").contentType(MediaType.APPLICATION_JSON).content("""
+                {"model":"g","input":"plot sin(x)","conversation":"%s",
+                 "tools":[{"type":"code_interpreter","container":{"type":"auto"}}]}""".formatted(convId))).andReturn();
+        m.perform(asyncDispatch(started)).andExpect(status().isOk())
+                .andExpect(jsonPath("$.id").value("resp_up1"));
+
+        // the upstream does not know LLMate's conversation id: it is not forwarded
+        assertThat(new String(w.calls.get(0).body(), StandardCharsets.UTF_8)).doesNotContain("conv_");
+        List<Map<String, Object>> items = conversations.load(convId).orElseThrow().items();
+        assertThat(items).extracting(i -> i.get("type")).containsExactly("message", "code_interpreter_call");
+    }
+
+    @Test
+    void forwardedStreamAppendsItsItemsToTheConversation() throws Exception {
+        Wire w = new Wire(Set.of(LlmCapability.PASSTHROUGH, LlmCapability.CHAT));
+        ConversationStore conversations = new ConversationStore();
+        String convId = conversations.create(Map.of(), List.of()).id();
+        MockMvc m = mvc(w, conversations);
+        var started = m.perform(post("/v1/responses").contentType(MediaType.APPLICATION_JSON).content("""
+                {"model":"g","input":"draw","stream":true,"conversation":"%s","tools":[{"type":"image_generation"}]}"""
+                .formatted(convId))).andReturn();
+        var res = m.perform(asyncDispatch(started)).andExpect(status().isOk()).andReturn().getResponse();
+        for (int i = 0; i < 100 && conversations.load(convId).orElseThrow().items().isEmpty(); i++) {
+            Thread.sleep(20);
+        }
+        assertThat(res.getContentAsString()).contains("response.completed");
+        assertThat(conversations.load(convId).orElseThrow().items()).hasSize(1);
+    }
+
+    @Test
+    void forwardedCallOnAnUnknownConversationIsNotFound() throws Exception {
+        Wire w = new Wire(Set.of(LlmCapability.PASSTHROUGH, LlmCapability.CHAT));
+        MockMvc m = mvc(w);
+        m.perform(post("/v1/responses").contentType(MediaType.APPLICATION_JSON).content("""
+                {"model":"g","input":"x","conversation":"conv_nope","tools":[{"type":"image_generation"}]}"""))
+                .andExpect(status().isNotFound());
+        assertThat(w.calls).isEmpty();
+    }
+
+    @Test
+    void storedPromptTemplateIsForwardedRaw() throws Exception {
+        Wire w = new Wire(Set.of(LlmCapability.PASSTHROUGH, LlmCapability.CHAT));
+        MockMvc m = mvc(w);
+        var started = m.perform(post("/v1/responses").contentType(MediaType.APPLICATION_JSON).content("""
+                {"model":"g","input":"x","prompt":{"id":"pmpt_1","version":"2","variables":{"name":"Ada"}}}"""))
+                .andReturn();
+        m.perform(asyncDispatch(started)).andExpect(status().isOk())
+                .andExpect(jsonPath("$.id").value("resp_up1"));
+        LlmPassthroughRequest c = w.calls.get(0);
+        assertThat(c.path()).isEqualTo("/responses");
+        assertThat(new String(c.body(), StandardCharsets.UTF_8)).contains("\"prompt\"", "\"pmpt_1\"", "\"variables\"");
+    }
+
+    @Test
+    void storedPromptTemplateWithoutAWireDeploymentIsRefused() throws Exception {
+        Wire w = new Wire(Set.of(LlmCapability.CHAT));
+        MockMvc m = mvc(w);
+        var started = m.perform(post("/v1/responses").contentType(MediaType.APPLICATION_JSON).content("""
+                {"model":"g","input":"x","prompt":{"id":"pmpt_1"}}""")).andReturn();
+        m.perform(asyncDispatch(started)).andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.error.param").value("prompt"));
+        assertThat(w.calls).isEmpty();
     }
 
     @Test

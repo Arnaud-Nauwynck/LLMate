@@ -87,6 +87,21 @@ public final class RouterTestSupportAccess {
         return of(a);
     }
 
+    /** A fake model whose every answer asks for the given tool calls, in one answer. */
+    public static Fixture scriptedToolCalls(String id, List<com.llmate.model.LlmToolCall> calls) {
+        var a = new RouterTestSupport.FakeAdapter(id).then(() -> new com.llmate.model.LlmChatResponse("id", id, "m",
+                List.of(new com.llmate.model.LlmChoice(0, new com.llmate.model.LlmMessage(com.llmate.model.MessageRole.ASSISTANT,
+                        "", calls, null, null), "tool_calls")), com.llmate.model.LlmUsage.of(1, 1), java.time.Instant.now()));
+        return of(a);
+    }
+
+    /** As {@link #streaming}, with extra configuration applied before the startup. */
+    public static Fixture streamingWith(String id, java.util.function.Consumer<LlmateProperties> configure, String... deltas) {
+        var a = new RouterTestSupport.FakeAdapter(id).thenStream(() -> RouterTestSupport.tokens(id, deltas));
+        var rig = new RouterTestSupport.Rig().configure(configure).build(a);
+        return new Fixture(rig.gateway, rig.registry, rig.props, rig.router, a);
+    }
+
     public static Fixture streaming(String id, String... deltas) {
         return of(new RouterTestSupport.FakeAdapter(id).thenStream(() -> RouterTestSupport.tokens(id, deltas)));
     }

@@ -57,11 +57,30 @@ public class OpenAiResponsesController {
     public Mono<ResponseEntity<Object>> responses(@RequestBody Map<String, Object> body,
             @RequestHeader Map<String, String> headers) {
         java.util.Optional<String> hosted = ResponsesForwarder.hostedTool(body);
+        if (hosted.isEmpty() && body.get("prompt") != null) {
+            // a stored prompt template goes raw to an openai-passthrough deployment, as built-in tools do
+            hosted = java.util.Optional.of(ResponsesForwarder.PROMPT_TEMPLATE);
+        }
         boolean upstreamPrevious = body.get("previous_response_id") instanceof String prev && store.load(prev).isEmpty()
                 && forwarder != null && forwardedId(prev);
         if (hosted.isPresent() || upstreamPrevious) {
             String tool = hosted.orElse("previous_response_id");
-            return Mono.fromCallable(() -> forwarder.create(body, tool)).subscribeOn(reactor.core.scheduler.Schedulers.boundedElastic());
+            String convId = conversationId(body);
+            java.util.function.Consumer<List<Map<String, Object>>> onDone = out -> { };
+            if (convId != null) {
+                if (body.get("previous_response_id") != null) {
+                    throw new OpenAiController.OpenAiBadRequest("use either 'previous_response_id' or 'conversation'",
+                            "conversation", null);
+                }
+                if (conversations.load(convId).isEmpty()) {
+                    throw new OpenAiController.OpenAiNotFound("Conversation with id '" + convId + "' not found.", "conversation");
+                }
+                List<Map<String, Object>> inputs = inputItems(body);
+                onDone = out -> appendItems(convId, inputs, out);
+            }
+            java.util.function.Consumer<List<Map<String, Object>>> keep = onDone;
+            return Mono.fromCallable(() -> forwarder.create(body, tool, keep))
+                    .subscribeOn(reactor.core.scheduler.Schedulers.boundedElastic());
         }
         String convId = conversationId(body);
         List<Map<String, Object>> history = convId != null ? conversationHistory(convId) : historyOf(body);
@@ -486,6 +505,8 @@ public class OpenAiResponsesController {
         Map<String, Object> resp = response(body, respId, r.getModel(), created,
                 cut ? "incomplete" : "completed", cut ? "max_output_tokens" : null, output, r.getUsage());
         resp.put("background", true);
+        // events first: a reader that sees the terminal status must find every event already stored
+        store.saveEvents(respId, toStored(replayEvents(resp)));
         saver.save(resp, answerOf(output));
     }
 
@@ -497,7 +518,20 @@ public class OpenAiResponsesController {
         Map<String, Object> resp = response(body, respId, null, created, "failed", null, List.of(), null);
         resp.put("background", true);
         resp.put("error", Map.of("code", "server_error", "message", String.valueOf(err.getMessage())));
+        int[] seq = {0};
+        Map<String, Object> started = response(body, respId, null, created, "in_progress", null, List.of(), null);
+        started.put("background", true);
+        List<ServerSentEvent<String>> events = List.of(
+                ev(seq, "response.created", Map.of("response", started)),
+                ev(seq, "response.in_progress", Map.of("response", started)),
+                ev(seq, "response.failed", Map.of("response", resp)));
+        store.saveEvents(respId, toStored(events));
         store.save(respId, new ResponseStore.Entry(resp, inputs, List.of()));
+    }
+
+    /** The SSE events in the form the store keeps them: event name and JSON data, in emission order. */
+    private static List<ResponseStore.Event> toStored(List<ServerSentEvent<String>> events) {
+        return events.stream().map(e -> new ResponseStore.Event(e.event(), e.data())).toList();
     }
 
     /** Called with the final response and the assistant chat message once an answer is complete. */
@@ -517,8 +551,71 @@ public class OpenAiResponsesController {
     }
 
     @GetMapping("/responses/{id}")
-    public ResponseEntity<Object> get(@PathVariable String id, jakarta.servlet.http.HttpServletRequest http) {
-        return upstream("GET", id, null, http.getQueryString()).orElseGet(() -> ResponseEntity.ok(entry(id).response()));
+    public ResponseEntity<Object> get(@PathVariable String id,
+            @RequestParam(required = false) Boolean stream,
+            @RequestParam(name = "starting_after", required = false) Long startingAfter,
+            jakarta.servlet.http.HttpServletRequest http) {
+        var up = upstream("GET", id, null, http.getQueryString());
+        if (up.isPresent()) {
+            return up.get();
+        }
+        ResponseStore.Entry e = entry(id);
+        if (Boolean.TRUE.equals(stream)) {
+            return ResponseEntity.ok().contentType(MediaType.TEXT_EVENT_STREAM)
+                    .<Object>body(resume(id, startingAfter == null ? -1 : startingAfter));
+        }
+        return ResponseEntity.ok(e.response());
+    }
+
+    /** Statuses after which a response no longer changes. */
+    private static final Set<String> TERMINAL = Set.of("completed", "failed", "incomplete", "cancelled");
+    /** How long a stream waits for a background run that never ends. */
+    private static final java.time.Duration RESUME_MAX_WAIT = java.time.Duration.ofMinutes(10);
+
+    /**
+     * Stored events of {@code id} with {@code sequence_number} above {@code after}, in order. While the response is still
+     * queued or running the stream keeps polling the store and ends when the response is terminal. A terminal response
+     * without stored events (a non-background answer) is replayed from the response itself.
+     */
+    private Flux<ServerSentEvent<String>> resume(String id, long after) {
+        long[] cursor = {after};
+        boolean[] finished = {false};
+        long deadline = System.currentTimeMillis() + RESUME_MAX_WAIT.toMillis();
+        return Flux.interval(java.time.Duration.ZERO, java.time.Duration.ofMillis(100), reactor.core.scheduler.Schedulers.boundedElastic())
+                .takeWhile(t -> !finished[0])
+                .concatMap(t -> {
+                    ResponseStore.Entry e = store.load(id).orElse(null);
+                    if (e == null) {
+                        finished[0] = true;
+                        return Flux.empty();
+                    }
+                    // read the status after the events: a terminal status means its events are already stored
+                    boolean terminal = TERMINAL.contains(String.valueOf(e.response().get("status")));
+                    List<ResponseStore.Event> stored = store.events(id);
+                    if (stored.isEmpty() && terminal) {
+                        stored = toStored(replayEvents(e.response()));
+                    }
+                    List<ServerSentEvent<String>> batch = new ArrayList<>();
+                    for (ResponseStore.Event ev : stored) {
+                        long seq = sequenceNumber(ev.data());
+                        if (seq > cursor[0]) {
+                            batch.add(ServerSentEvent.<String>builder(ev.data()).event(ev.event()).build());
+                            cursor[0] = seq;
+                        }
+                    }
+                    if (terminal || System.currentTimeMillis() > deadline) {
+                        finished[0] = true;
+                    }
+                    return Flux.fromIterable(batch);
+                });
+    }
+
+    private static long sequenceNumber(String data) {
+        try {
+            return MAPPER.readTree(data).path("sequence_number").asLong(-1);
+        } catch (JsonProcessingException ex) {
+            return -1;
+        }
     }
 
     @DeleteMapping("/responses/{id}")
@@ -597,6 +694,16 @@ public class OpenAiResponsesController {
     /** Stored item types {@link #addItem} turns into chat messages. */
     private static final Set<String> REPLAYED_TYPES = Set.of("message", "function_call", "custom_tool_call",
             "function_call_output", "custom_tool_call_output");
+
+    /** Appends the request's input items and the answer's output items to a conversation (forwarded calls). */
+    private void appendItems(String convId, List<Map<String, Object>> inputs, List<Map<String, Object>> output) {
+        var c = conversations.load(convId);
+        if (c.isPresent()) {
+            c.get().items().addAll(inputs);
+            c.get().items().addAll(output);
+            conversations.save(c.get());
+        }
+    }
 
     /** Conversation items as chat messages. */
     private List<Map<String, Object>> conversationHistory(String id) {
@@ -792,6 +899,7 @@ public class OpenAiResponsesController {
             }
         }
         if (b.get("prompt") != null) {
+            // only reached without a wire deployment: the forwarder sends templates raw when one exists
             throw new OpenAiController.OpenAiBadRequest("stored 'prompt' templates are not supported", "prompt", "unsupported_parameter");
         }
         if (b.get("include") instanceof List<?> inc) {
@@ -1271,8 +1379,12 @@ public class OpenAiResponsesController {
         return ResponseEntity.ok().headers(done.getHeaders()).contentType(MediaType.TEXT_EVENT_STREAM).<Object>body(replay(resp));
     }
 
-    @SuppressWarnings("unchecked")
     static Flux<ServerSentEvent<String>> replay(Map<String, Object> resp) {
+        return Flux.fromIterable(replayEvents(resp));
+    }
+
+    @SuppressWarnings("unchecked")
+    static List<ServerSentEvent<String>> replayEvents(Map<String, Object> resp) {
         int[] seq = {0};
         List<ServerSentEvent<String>> out = new ArrayList<>();
         Map<String, Object> started = new LinkedHashMap<>(resp);
@@ -1352,7 +1464,7 @@ public class OpenAiResponsesController {
             idx++;
         }
         out.add(ev(seq, "response.completed", Map.of("response", resp)));
-        return Flux.fromIterable(out);
+        return out;
     }
 
     /**

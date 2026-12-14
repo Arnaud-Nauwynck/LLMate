@@ -1,5 +1,6 @@
 package com.llmate.openai;
 
+import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.llmate.gateway.LlmGateway;
@@ -21,6 +22,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.function.Consumer;
 
 /**
  * {@code POST /v1/responses} with a built-in tool the chat bridge cannot run ({@code code_interpreter},
@@ -34,6 +36,9 @@ import java.util.Set;
 final class ResponsesForwarder {
 
     /** Tool types the chat bridge handles itself. */
+    /** Pseudo tool type of a stored prompt template ({@code prompt}: id, version, variables), forwarded raw like a built-in tool. */
+    static final String PROMPT_TEMPLATE = "prompt";
+
     static final Set<String> BRIDGED_TOOLS = Set.of("function", "custom", "mcp", "file_search", "web_search", "web_search_preview");
 
     private static final ObjectMapper MAPPER = new ObjectMapper();
@@ -59,11 +64,17 @@ final class ResponsesForwarder {
         return Optional.empty();
     }
 
-    /** Forwards the create call; streams are relayed event by event. */
-    ResponseEntity<Object> create(Map<String, Object> body, String tool) {
-        if (!(body.get("model") instanceof String model) || model.isBlank()) {
+    /**
+     * Forwards the create call; streams are relayed event by event. {@code onDone} receives the output items of a
+     * successful answer (the completed or incomplete response), once. The {@code conversation} key is LLMate's own
+     * (its id means nothing upstream), so it is not forwarded.
+     */
+    ResponseEntity<Object> create(Map<String, Object> request, String tool, Consumer<List<Map<String, Object>>> onDone) {
+        if (!(request.get("model") instanceof String model) || model.isBlank()) {
             throw new OpenAiController.OpenAiBadRequest("'model' is a required property", "model", "missing_required_parameter");
         }
+        Map<String, Object> body = new LinkedHashMap<>(request);
+        body.remove("conversation");
         boolean stream = Boolean.TRUE.equals(body.get("stream"));
         String pinned = body.get("previous_response_id") instanceof String prev
                 ? affinity.lookup("/responses/" + prev).orElse(null) : null;
@@ -85,13 +96,15 @@ final class ResponsesForwarder {
         LlmPassthroughResponse r = meta.value();
         if (stream && r.stream() != null && r.status() / 100 == 2) {
             return OpenAiController.withRateLimit(ResponseEntity.ok(), gateway, servedBy)
-                    .contentType(MediaType.TEXT_EVENT_STREAM).body(relay(r, servedBy, deploymentId));
+                    .contentType(MediaType.TEXT_EVENT_STREAM).body(relay(r, servedBy, deploymentId, onDone));
         }
         byte[] answer = r.stream() != null ? readAll(r) : r.body();
         if (r.status() / 100 == 2) {
             affinity.record(answer, deploymentId);
             try {
-                recordSpend(servedBy, MAPPER.readTree(answer));
+                JsonNode resp = MAPPER.readTree(answer);
+                recordSpend(servedBy, resp);
+                onDone.accept(outputOf(resp));
             } catch (IOException | RuntimeException ignored) {
                 // not JSON: forwarded all the same
             }
@@ -127,12 +140,16 @@ final class ResponsesForwarder {
     }
 
     static OpenAiController.OpenAiBadRequest refusal(String tool) {
+        if (PROMPT_TEMPLATE.equals(tool)) {
+            return new OpenAiController.OpenAiBadRequest("stored 'prompt' templates are not supported", "prompt", "unsupported_parameter");
+        }
         return new OpenAiController.OpenAiBadRequest("tool type '" + tool + "' is not supported (function tools only;"
                 + " built-in tools are forwarded to openai-passthrough deployments only)", "tools", "unsupported_parameter");
     }
 
     /** Upstream SSE events relayed one by one; the created id is remembered, the completed usage priced. */
-    private Flux<ServerSentEvent<String>> relay(LlmPassthroughResponse r, String servedBy, String deploymentId) {
+    private Flux<ServerSentEvent<String>> relay(LlmPassthroughResponse r, String servedBy, String deploymentId,
+            Consumer<List<Map<String, Object>>> onDone) {
         return Flux.using(() -> new BufferedReader(new InputStreamReader(r.stream(), StandardCharsets.UTF_8)),
                         reader -> Flux.fromStream(reader.lines()), reader -> {
                             try {
@@ -154,13 +171,13 @@ final class ResponsesForwarder {
                             data.append(data.isEmpty() ? "" : "\n").append(l.substring(5).trim());
                         }
                     }
-                    onEvent(data.toString(), servedBy, deploymentId);
+                    onEvent(data.toString(), servedBy, deploymentId, onDone);
                     ServerSentEvent.Builder<String> b = ServerSentEvent.<String>builder().data(data.toString());
                     return event == null ? b.build() : b.event(event).build();
                 });
     }
 
-    private void onEvent(String data, String servedBy, String deploymentId) {
+    private void onEvent(String data, String servedBy, String deploymentId, Consumer<List<Map<String, Object>>> onDone) {
         if (!data.contains("\"response.created\"") && !data.contains("\"response.completed\"")
                 && !data.contains("\"response.incomplete\"")) {
             return;
@@ -173,10 +190,18 @@ final class ResponsesForwarder {
                 affinity.record(MAPPER.writeValueAsBytes(Map.of("id", resp.get("id").asText())), deploymentId);
             } else if (!"response.created".equals(type)) {
                 recordSpend(servedBy, resp);
+                onDone.accept(outputOf(resp));
             }
         } catch (IOException | RuntimeException ignored) {
             // relayed all the same
         }
+    }
+
+    private static final TypeReference<List<Map<String, Object>>> ITEMS = new TypeReference<>() { };
+
+    /** The {@code output} items of a response object, as stored in a conversation. */
+    private static List<Map<String, Object>> outputOf(JsonNode response) {
+        return response.path("output").isArray() ? MAPPER.convertValue(response.path("output"), ITEMS) : List.of();
     }
 
     /** Prices the Responses {@code usage} ({@code input_tokens}, {@code output_tokens}, cached and reasoning details). */

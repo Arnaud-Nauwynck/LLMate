@@ -140,6 +140,22 @@ class OpenAiResponsesControllerTest {
     }
 
     @Test
+    void truncationAutoOnTheStreamingPathDropsTheOldestItemsUntilThePromptFits() throws Exception {
+        var f = RouterTestSupportAccess.streamingWith("a", p -> p.getRouting().getMaxInputTokens().put("a/m", 100), "ok");
+        var c = new OpenAiResponsesController(f.gateway());
+        String json = "{\"model\":\"a/m\",\"stream\":true,\"truncation\":\"auto\",\"input\":" + longHistoryInput() + "}";
+        var body = new com.fasterxml.jackson.databind.ObjectMapper().readValue(json, Map.class);
+        // the stream plan refuses the full history; truncation auto drops the oldest items and then streams
+        var resp = (org.springframework.http.ResponseEntity<?>) c.responses(body, Map.of()).block();
+        @SuppressWarnings("unchecked")
+        var events = ((reactor.core.publisher.Flux<org.springframework.http.codec.ServerSentEvent<String>>) resp.getBody()).collectList().block();
+        assertThat(events.get(0).event()).isEqualTo("response.created");
+        assertThat(events.stream().map(e -> e.event()).toList()).contains("response.completed");
+        assertThat(f.lastRequest().getMessages()).hasSizeLessThan(6);
+        assertThat(f.lastRequest().getMessages().get(f.lastRequest().getMessages().size() - 1).getContent()).isEqualTo("hi");
+    }
+
+    @Test
     void truncationAutoIsRefusedWithMcpOrFileSearch() throws Exception {
         MockMvc m = mvc(RouterTestSupportAccess.scripted("a", "ok"));
         m.perform(post("/v1/responses").contentType(MediaType.APPLICATION_JSON)
@@ -200,6 +216,43 @@ class OpenAiResponsesControllerTest {
         m.perform(post("/v1/responses").contentType(MediaType.APPLICATION_JSON)
                 .content("{\"model\":\"a/m\",\"input\":\"x\",\"background\":true,\"tools\":[{\"type\":\"file_search\"}]}"))
                 .andExpect(status().isBadRequest());
+    }
+
+    @Test
+    void maxToolCallsCapsTheFileSearchCallsAndTheExtraOnesAreNotSearched() throws Exception {
+        var calls = List.of(
+                new LlmToolCall("c1", OpenAiResponsesController.FILE_SEARCH_FN, "{\"queries\":[\"q1\"]}"),
+                new LlmToolCall("c2", OpenAiResponsesController.FILE_SEARCH_FN, "{\"queries\":[\"q2\"]}"),
+                new LlmToolCall("c3", OpenAiResponsesController.FILE_SEARCH_FN, "{\"queries\":[\"q3\"]}"));
+        var f = RouterTestSupportAccess.scriptedToolCalls("a", calls);
+        var rag = new com.llmate.rag.LlmRagService(f.registry());
+        rag.ingest("doc1", "Geo", "The capital of France is Paris.");
+        var c = new OpenAiResponsesController(f.gateway());
+        c.setRag(rag);
+        MockMvc m = MockMvcBuilders.standaloneSetup(c).setControllerAdvice(new OpenAiExceptionHandler()).build();
+        String out = call(m, "{\"model\":\"a/m\",\"input\":\"capital?\",\"max_tool_calls\":2,"
+                + "\"tools\":[{\"type\":\"file_search\",\"vector_store_ids\":[\"vs_1\"]}]}");
+        // the first two calls are processed, the third is ignored: only q1 and q2 are searched
+        assertThat((String) com.jayway.jsonpath.JsonPath.read(out, "$.output[0].type")).isEqualTo("file_search_call");
+        assertThat((List<String>) com.jayway.jsonpath.JsonPath.read(out, "$.output[0].queries")).containsExactly("q1", "q2");
+        assertThat((Integer) com.jayway.jsonpath.JsonPath.read(out, "$.max_tool_calls")).isEqualTo(2);
+    }
+
+    @Test
+    void maxToolCallsZeroSkipsTheFileSearch() throws Exception {
+        var calls = List.of(new LlmToolCall("c1", OpenAiResponsesController.FILE_SEARCH_FN, "{\"queries\":[\"q1\"]}"));
+        var f = RouterTestSupportAccess.scriptedToolCalls("a", calls);
+        var rag = new com.llmate.rag.LlmRagService(f.registry());
+        rag.ingest("doc1", "Geo", "The capital of France is Paris.");
+        var c = new OpenAiResponsesController(f.gateway());
+        c.setRag(rag);
+        MockMvc m = MockMvcBuilders.standaloneSetup(c).setControllerAdvice(new OpenAiExceptionHandler()).build();
+        String out = call(m, "{\"model\":\"a/m\",\"input\":\"capital?\",\"max_tool_calls\":0,"
+                + "\"tools\":[{\"type\":\"file_search\",\"vector_store_ids\":[\"vs_1\"]}]}");
+        // cap 0: no search runs, so the answer has no hits and no file_search results
+        assertThat((String) com.jayway.jsonpath.JsonPath.read(out, "$.output[0].type")).isEqualTo("file_search_call");
+        assertThat((List<?>) com.jayway.jsonpath.JsonPath.read(out, "$.output[0].queries")).isEmpty();
+        assertThat(f.lastRequest().getMessages()).extracting(x -> x.getContent()).noneMatch(t -> t != null && t.contains("Paris."));
     }
 
     @Test
@@ -285,6 +338,29 @@ class OpenAiResponsesControllerTest {
     }
 
     @Test
+    void inputItemsAfterCursorStartsAfterTheItemAndIncludeIsAccepted() throws Exception {
+        var f = RouterTestSupportAccess.scripted("a", "hello");
+        MockMvc m = mvc(f);
+        String first = call(m, "{\"model\":\"a/m\",\"input\":[{\"role\":\"user\",\"content\":\"a\"},"
+                + "{\"role\":\"user\",\"content\":\"b\"},{\"role\":\"user\",\"content\":\"c\"}]}");
+        String id = com.jayway.jsonpath.JsonPath.read(first, "$.id");
+        String base = "/v1/responses/" + id + "/input_items";
+        // ascending order: the ids of the three items in input order
+        String asc = m.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get(base + "?order=asc"))
+                .andExpect(status().isOk()).andReturn().getResponse().getContentAsString();
+        String idA = com.jayway.jsonpath.JsonPath.read(asc, "$.data[0].id");
+        String idB = com.jayway.jsonpath.JsonPath.read(asc, "$.data[1].id");
+        // after=<first item> starts at the second; include is accepted (a value the store does not produce)
+        m.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get(base + "?order=asc&after=" + idA
+                + "&include=message.input_image.image_url"))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.data[0].id").value(idB))
+                .andExpect(jsonPath("$.data[0].content[0].text").value("b"));
+        // an unknown cursor is a 400
+        m.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get(base + "?after=msg_nope"))
+                .andExpect(status().isBadRequest());
+    }
+
+    @Test
     void storedResponseChainsRetrievesListsInputAndDeletes() throws Exception {
         var f = RouterTestSupportAccess.scripted("a", "hello");
         MockMvc m = mvc(f);
@@ -354,5 +430,64 @@ class OpenAiResponsesControllerTest {
         m.perform(post("/v1/responses").contentType(MediaType.APPLICATION_JSON)
                 .content("{\"model\":\"a/m\",\"input\":\"hi\",\"background\":true,\"store\":false}"))
                 .andExpect(status().isBadRequest());
+    }
+
+    @Test
+    void backgroundResponseEventsAreStoredInOrder() throws Exception {
+        var f = RouterTestSupportAccess.scripted("a", "bg answer");
+        var store = new ResponseStore(new com.llmate.store.InMemorySharedStore());
+        MockMvc m = MockMvcBuilders.standaloneSetup(new OpenAiResponsesController(f.gateway(), store, new ConversationStore()))
+                .setControllerAdvice(new OpenAiExceptionHandler()).build();
+        var started = m.perform(post("/v1/responses").contentType(MediaType.APPLICATION_JSON)
+                .content("{\"model\":\"a/m\",\"input\":\"hi\",\"background\":true}"))
+                .andExpect(request().asyncStarted()).andReturn();
+        String first = m.perform(asyncDispatch(started)).andReturn().getResponse().getContentAsString();
+        String id = com.jayway.jsonpath.JsonPath.read(first, "$.id");
+        List<ResponseStore.Event> events = List.of();
+        for (int i = 0; i < 100 && events.isEmpty(); i++) {
+            events = store.events(id);
+            Thread.sleep(50);
+        }
+        assertThat(events).isNotEmpty();
+        assertThat(events.get(0).event()).isEqualTo("response.created");
+        assertThat(events.get(1).event()).isEqualTo("response.in_progress");
+        assertThat(events.get(events.size() - 1).event()).isEqualTo("response.completed");
+        assertThat(events.stream().map(ResponseStore.Event::event)).contains("response.output_text.delta");
+        // sequence numbers run 0..n-1 in the order the events were stored
+        for (int i = 0; i < events.size(); i++) {
+            Integer seq = com.jayway.jsonpath.JsonPath.read(events.get(i).data(), "$.sequence_number");
+            assertThat(seq).isEqualTo(i);
+        }
+    }
+
+    @Test
+    void resumeStreamReplaysEventsAfterStartingAfterAndEndsWithCompleted() throws Exception {
+        var f = RouterTestSupportAccess.scripted("a", "bg answer");
+        var store = new ResponseStore(new com.llmate.store.InMemorySharedStore());
+        MockMvc m = MockMvcBuilders.standaloneSetup(new OpenAiResponsesController(f.gateway(), store, new ConversationStore()))
+                .setControllerAdvice(new OpenAiExceptionHandler()).build();
+        var started = m.perform(post("/v1/responses").contentType(MediaType.APPLICATION_JSON)
+                .content("{\"model\":\"a/m\",\"input\":\"hi\",\"background\":true}"))
+                .andExpect(request().asyncStarted()).andReturn();
+        String id = com.jayway.jsonpath.JsonPath.read(m.perform(asyncDispatch(started)).andReturn().getResponse().getContentAsString(), "$.id");
+        for (int i = 0; i < 100 && store.events(id).isEmpty(); i++) {
+            Thread.sleep(50);
+        }
+        int total = store.events(id).size();
+        var resumed = m.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders
+                .get("/v1/responses/" + id).param("stream", "true").param("starting_after", "3"))
+                .andExpect(request().asyncStarted()).andReturn();
+        String sse = m.perform(asyncDispatch(resumed)).andReturn().getResponse().getContentAsString();
+        java.util.regex.Matcher seqs = java.util.regex.Pattern.compile("\"sequence_number\":(\\d+)").matcher(sse);
+        List<Integer> got = new java.util.ArrayList<>();
+        while (seqs.find()) {
+            got.add(Integer.parseInt(seqs.group(1)));
+        }
+        assertThat(got).hasSize(total - 4);
+        for (int i = 0; i < got.size(); i++) {
+            assertThat(got.get(i)).isEqualTo(4 + i);
+        }
+        assertThat(sse).contains("event:response.completed");
+        assertThat(sse).doesNotContain("event:response.created");
     }
 }

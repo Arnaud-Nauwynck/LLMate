@@ -932,6 +932,11 @@ public class LlmGateway {
         StreamCallLoop.StreamRun run = streams.new StreamRun(st);
         long started = System.currentTimeMillis();
         LlmException cooled = cooledPrimary(st, primary);
+        if (cooled == null) {
+            // The attempt prepares its request only when the stream is subscribed, so a context-window refusal would
+            // surface after the plan (where truncation auto cannot retry it). Preparing the primary now raises it here.
+            targets.prepare(java.util.Set.of(primary.describe()), primary, processed);
+        }
         Flux<LlmStreamChunk> flux = cooled != null ? run.skipCooled(primary, cooled) : run.attempt(primary, 0);
         if (cacheKey != null && !cc.noStore()) {
             flux = streams.recordForCache(flux, run, cacheKey, cc);

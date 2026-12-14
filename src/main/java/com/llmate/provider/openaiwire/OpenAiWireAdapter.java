@@ -68,6 +68,47 @@ public class OpenAiWireAdapter implements LlmProviderAdapter {
         return Set.of(LlmCapability.CHAT, LlmCapability.STREAMING, LlmCapability.EMBEDDINGS, LlmCapability.IMAGE_GENERATION, LlmCapability.PASSTHROUGH);
     }
 
+    /**
+     * Moderation over the wire ({@code POST /moderations}; Azure: the deployment's moderation path), text or multimodal parts.
+     * Not advertised by this adapter: the Azure generic adapter exposes it for omni-moderation deployments.
+     */
+    public com.llmate.model.LlmModerationResponse moderate(com.llmate.model.LlmModerationRequest request) {
+        try {
+            var body = new java.util.LinkedHashMap<String, Object>();
+            body.put("model", request.getModel());
+            body.put("input", request.getInputParts() != null ? request.getInputParts() : request.getInput());
+            HttpResponse<String> r = client.post("/moderations", OpenAiWireMapper.JSON.writeValueAsString(body));
+            if (r.statusCode() / 100 != 2) {
+                throw OpenAiWireClient.httpError(id, r.statusCode(), r.headers().allValues("retry-after"), r.body());
+            }
+            var root = OpenAiWireMapper.JSON.readTree(r.body());
+            var first = root.path("results").path(0);
+            var categories = new java.util.LinkedHashMap<String, Boolean>();
+            var scores = new java.util.LinkedHashMap<String, Double>();
+            for (var e : first.path("categories").properties()) {
+                categories.put(e.getKey(), e.getValue().asBoolean());
+            }
+            for (var e : first.path("category_scores").properties()) {
+                scores.put(e.getKey(), e.getValue().asDouble());
+            }
+            java.util.Map<String, java.util.List<String>> applied = null;
+            if (first.path("category_applied_input_types").isObject()) {
+                applied = new java.util.LinkedHashMap<>();
+                for (var e : first.path("category_applied_input_types").properties()) {
+                    java.util.List<String> types = new java.util.ArrayList<>();
+                    e.getValue().forEach(t -> types.add(t.asText()));
+                    applied.put(e.getKey(), types);
+                }
+            }
+            return new com.llmate.model.LlmModerationResponse(id, root.path("model").asText(request.getModel()),
+                    first.path("flagged").asBoolean(), categories, scores, applied);
+        } catch (LlmException e) {
+            throw e;
+        } catch (Exception e) {
+            throw ProviderErrorClassifier.classify(id, e);
+        }
+    }
+
     @Override
     public LlmChatResponse chat(LlmChatRequest request) {
         try {

@@ -86,22 +86,31 @@ public class OpenAiController {
     public Mono<ResponseEntity<Object>> chatCompletions(@RequestBody Map<String, Object> body,
             @RequestHeader Map<String, String> headers) {
         LlmChatRequest req = toChatRequest(body, headers);
-        // raw mode: a wire deployment forwards the caller's body as is; the others ignore it
-        req.setWireBody(new LinkedHashMap<>(body));
+        Map<String, Object> moderation = moderationParam(body);
+        // raw mode: a wire deployment forwards the caller's body as is; `moderation` is LLMate's to run, not the upstream's
+        Map<String, Object> wireBody = new LinkedHashMap<>(body);
+        wireBody.remove("moderation");
+        req.setWireBody(wireBody);
         req.setWireMessagesSnapshot(String.valueOf(req.getMessages()));
         boolean stream = Boolean.TRUE.equals(body.get("stream"));
         if (!stream) {
             return Mono.fromCallable(() -> {
                 LlmChatResponse r = gateway.chat(req);
+                Map<String, Object> out = r.getWireBody() != null ? new LinkedHashMap<>(r.getWireBody()) : chatResponse(r);
+                if (moderation != null) {
+                    out.put("moderation", chatModeration(moderation, req, r, this::moderate));
+                }
                 return withRateLimit(ResponseEntity.ok(), gateway, r.getServedBy()).contentType(MediaType.APPLICATION_JSON)
-                        .<Object>body(r.getWireBody() != null ? r.getWireBody() : chatResponse(r));
+                        .<Object>body(out);
             }).subscribeOn(reactor.core.scheduler.Schedulers.boundedElastic());
         }
         boolean includeUsage = body.get("stream_options") instanceof Map<?, ?> so && Boolean.TRUE.equals(so.get("include_usage"));
+        java.util.function.Function<String, Map<String, Object>> streamModeration = moderation == null ? null
+                : outputText -> streamModeration(moderation, req, outputText, this::moderate);
         return gateway.chatStreamPlanAsync(req).map(plan -> withRateLimit(ResponseEntity.ok(), gateway, plan.primary())
                 .contentType(MediaType.TEXT_EVENT_STREAM)
                 .header("x-llmate-primary", plan.primary())
-                .<Object>body(sse(plan.flux(), req.getModel(), includeUsage)));
+                .<Object>body(sse(plan.flux(), req.getModel(), includeUsage, streamModeration)));
     }
 
     /**
@@ -134,6 +143,15 @@ public class OpenAiController {
 
     /** Chunks as {@code chat.completion.chunk} events, then the optional usage chunk, then {@code [DONE]}. */
     static Flux<ServerSentEvent<String>> sse(Flux<LlmStreamChunk> chunks, String requestedModel, boolean includeUsage) {
+        return sse(chunks, requestedModel, includeUsage, null);
+    }
+
+    /**
+     * As {@link #sse(Flux, String, boolean)}; with {@code moderation} (the answer's streamed text to its moderation object)
+     * a final {@code moderation} chunk is sent after the usage chunk, before {@code [DONE]}.
+     */
+    static Flux<ServerSentEvent<String>> sse(Flux<LlmStreamChunk> chunks, String requestedModel, boolean includeUsage,
+            java.util.function.Function<String, Map<String, Object>> moderation) {
         long created = System.currentTimeMillis() / 1000;
         String[] id = {null};
         String[] model = {requestedModel};
@@ -142,8 +160,10 @@ public class OpenAiController {
         int[] toolIndex = {0};
         LlmUsage[] usage = {null};
         boolean[] rawUsage = {false};
+        StringBuilder outputText = new StringBuilder();
         Flux<ServerSentEvent<String>> events = chunks.concatMap(c -> {
             if (c.getWireData() != null) {
+                outputText.append(wireDeltaText(c.getWireData()));
                 // raw frame of a wire deployment: verbatim, except the usage-only frame the caller did not ask for
                 boolean usageOnly = c.getUsage() != null && EMPTY_CHOICES.matcher(c.getWireData()).find();
                 if (usageOnly && !includeUsage) {
@@ -166,6 +186,7 @@ public class OpenAiController {
             }
             if (c.getDeltaContent() != null && !c.getDeltaContent().isEmpty()) {
                 delta.put("content", c.getDeltaContent());
+                outputText.append(c.getDeltaContent());
             }
             if (c.getReasoningDelta() != null && !c.getReasoningDelta().isEmpty()) {
                 delta.put("reasoning_content", c.getReasoningDelta());
@@ -207,20 +228,43 @@ public class OpenAiController {
             }
             return Flux.fromIterable(out).map(OpenAiController::event);
         });
-        Flux<ServerSentEvent<String>> tail = Flux.defer(() -> {
-            List<ServerSentEvent<String>> t = new ArrayList<>();
+        Flux<ServerSentEvent<String>> usageTail = Flux.defer(() -> {
             if (includeUsage && usage[0] != null && !rawUsage[0]) {
                 Map<String, Object> m = chunk(id[0], created, model[0], null, null, usage(usage[0]));
                 m.put("choices", List.of());
-                t.add(event(m));
+                return Flux.just(event(m));
             }
-            t.add(ServerSentEvent.<String>builder("[DONE]").build());
-            return Flux.fromIterable(t);
+            return Flux.empty();
         });
-        return events.concatWith(tail).onErrorResume(e -> {
+        // the moderation is run off the event loop: it calls the moderation models, which block
+        Flux<ServerSentEvent<String>> moderationTail = moderation == null ? Flux.empty()
+                : Mono.fromCallable(() -> {
+                    Map<String, Object> m = chunk(id[0], created, model[0], null, null, null);
+                    m.put("choices", List.of());
+                    m.put("moderation", moderation.apply(outputText.toString()));
+                    return event(m);
+                }).subscribeOn(reactor.core.scheduler.Schedulers.boundedElastic()).flux();
+        Flux<ServerSentEvent<String>> done = Flux.just(ServerSentEvent.<String>builder("[DONE]").build());
+        return events.concatWith(usageTail).concatWith(moderationTail).concatWith(done).onErrorResume(e -> {
             LlmErrorCode c = e instanceof LlmException le ? le.getErrorCode() : LlmErrorCode.LLM_INTERNAL_ERROR;
             return Flux.just(event(OpenAiErrors.body(e.getMessage(), OpenAiErrors.typeOf(c), null, OpenAiErrors.codeOf(c))));
         });
+    }
+
+    /** The text a raw wire frame streams: its {@code choices[].delta.content}; empty when the frame carries none or is not JSON. */
+    private static String wireDeltaText(String wireData) {
+        StringBuilder sb = new StringBuilder();
+        try {
+            for (var ch : MAPPER.readTree(wireData).path("choices")) {
+                var content = ch.path("delta").path("content");
+                if (content.isTextual()) {
+                    sb.append(content.asText());
+                }
+            }
+        } catch (Exception e) {
+            // not a chat chunk (e.g. an error frame): no text
+        }
+        return sb.toString();
     }
 
     private static Map<String, Object> chunk(String id, long created, String model, Map<String, Object> delta,
@@ -328,6 +372,147 @@ public class OpenAiController {
         m.put("prompt_tokens_details", Map.of("cached_tokens", u.getCachedTokens(), "audio_tokens", u.getAudioPromptTokens()));
         m.put("completion_tokens_details", Map.of("reasoning_tokens", u.getReasoningTokens(),
                 "audio_tokens", u.getAudioCompletionTokens()));
+        return m;
+    }
+
+    /** The request's {@code moderation} ({@code ModerationParam}: {@code model}); null when absent. */
+    static Map<String, Object> moderationParam(Map<String, Object> body) {
+        Object m = body.get("moderation");
+        if (m == null) {
+            return null;
+        }
+        if (!(m instanceof Map<?, ?> mm)) {
+            throw new OpenAiBadRequest("'moderation' must be an object", "moderation", "invalid_type");
+        }
+        if (!(mm.get("model") instanceof String model) || model.isBlank()) {
+            throw new OpenAiBadRequest("'moderation.model' is a required property", "moderation.model", "missing_required_parameter");
+        }
+        return Map.of("model", model);
+    }
+
+    private LlmModerationResponse moderate(LlmModerationRequest request) {
+        return gateway.moderateWithMeta(request).value();
+    }
+
+    /** Non-streamed moderation of the chat request's input and of the generated output: the spec's {@code ChatCompletionModeration}. */
+    static Map<String, Object> chatModeration(Map<String, Object> param, LlmChatRequest req, LlmChatResponse r,
+            java.util.function.Function<LlmModerationRequest, LlmModerationResponse> moderate) {
+        List<LlmModerationRequest> input = inputModerations(param, req);
+        List<String> outputs = new ArrayList<>();
+        if (r.getChoices() != null) {
+            for (LlmChoice c : r.getChoices()) {
+                if (c.getMessage() != null && c.getMessage().getContent() != null && !c.getMessage().getContent().isBlank()) {
+                    outputs.add(c.getMessage().getContent());
+                }
+            }
+        }
+        return chatModeration(param, input, outputs, moderate);
+    }
+
+    /** The moderation requests of the chat request's input: one per message with images (multimodal) or with text. */
+    private static List<LlmModerationRequest> inputModerations(Map<String, Object> param, LlmChatRequest req) {
+        String model = (String) param.get("model");
+        boolean images = acceptsImages(model);
+        List<LlmModerationRequest> input = new ArrayList<>();
+        for (LlmMessage m : req.getMessages()) {
+            boolean text = m.getContent() != null && !m.getContent().isBlank();
+            if (images && m.hasImages()) {
+                // a multimodal input: its text and image parts moderated together, as one request
+                input.add(new LlmModerationRequest(null, model, null, moderationParts(m, text)));
+            } else if (text) {
+                input.add(new LlmModerationRequest(null, model, m.getContent()));
+            }
+        }
+        return input;
+    }
+
+    /** The moderation object for an input (already built as moderation requests) and the generated output texts. */
+    private static Map<String, Object> chatModeration(Map<String, Object> param, List<LlmModerationRequest> input,
+            List<String> outputs, java.util.function.Function<LlmModerationRequest, LlmModerationResponse> moderate) {
+        String model = (String) param.get("model");
+        List<LlmModerationRequest> output = new ArrayList<>();
+        for (String t : outputs) {
+            output.add(new LlmModerationRequest(null, model, t));
+        }
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("input", moderationResults(model, input, moderate));
+        out.put("output", moderationResults(model, output, moderate));
+        return out;
+    }
+
+    /** The moderation object of a streamed answer: its input is the request's, its output the text streamed out. */
+    static Map<String, Object> streamModeration(Map<String, Object> param, LlmChatRequest req, String outputText,
+            java.util.function.Function<LlmModerationRequest, LlmModerationResponse> moderate) {
+        return chatModeration(param, inputModerations(param, req), outputText.isEmpty() ? List.of() : List.of(outputText), moderate);
+    }
+
+    /** Moderation models that take image input (multimodal moderation); the others moderate the text parts only. */
+    static boolean acceptsImages(String model) {
+        return model != null && model.startsWith("omni-moderation");
+    }
+
+    /** The OpenAI content parts ({@code text}, {@code image_url}) of a message, for a multimodal moderation input. */
+    static List<Map<String, Object>> moderationParts(LlmMessage m, boolean text) {
+        List<Map<String, Object>> parts = new ArrayList<>();
+        if (text) {
+            parts.add(Map.of("type", "text", "text", m.getContent()));
+        }
+        for (int i = 0; i < m.getImages().size(); i++) {
+            Map<String, Object> imageUrl = new LinkedHashMap<>();
+            imageUrl.put("url", m.getImages().get(i));
+            String detail = m.getImageDetails() != null && i < m.getImageDetails().size() ? m.getImageDetails().get(i) : null;
+            if (detail != null) {
+                imageUrl.put("detail", detail);
+            }
+            parts.add(Map.of("type", "image_url", "image_url", imageUrl));
+        }
+        return parts;
+    }
+
+    /** One {@code moderation_results} (or {@code error} when the moderation call fails) for a list of moderation requests. */
+    private static Map<String, Object> moderationResults(String model, List<LlmModerationRequest> inputs,
+            java.util.function.Function<LlmModerationRequest, LlmModerationResponse> moderate) {
+        List<Map<String, Object>> results = new ArrayList<>();
+        String servedModel = model;
+        try {
+            for (LlmModerationRequest q : inputs) {
+                LlmModerationResponse m = moderate.apply(q);
+                if (m.getModel() != null) {
+                    servedModel = m.getModel();
+                }
+                results.add(moderationResult(m, model, q.getInputParts() != null));
+            }
+        } catch (RuntimeException e) {
+            Map<String, Object> err = new LinkedHashMap<>();
+            err.put("type", "error");
+            err.put("code", e instanceof LlmException le && le.getErrorCode() != null
+                    ? le.getErrorCode().name().toLowerCase(Locale.ROOT) : "moderation_failed");
+            err.put("message", String.valueOf(e.getMessage()));
+            return err;
+        }
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("type", "moderation_results");
+        out.put("model", servedModel);
+        out.put("results", results);
+        return out;
+    }
+
+    private static Map<String, Object> moderationResult(LlmModerationResponse r, String requestedModel, boolean multimodal) {
+        Map<String, Object> m = new LinkedHashMap<>();
+        m.put("type", "moderation_result");
+        m.put("model", r.getModel() != null ? r.getModel() : requestedModel);
+        m.put("flagged", r.isFlagged());
+        m.put("categories", r.getCategories() == null ? Map.of() : r.getCategories());
+        m.put("category_scores", r.getScores() == null ? Map.of() : r.getScores());
+        Map<String, Object> applied = new LinkedHashMap<>();
+        if (r.getAppliedInputTypes() != null) {
+            applied.putAll(r.getAppliedInputTypes());
+        } else if (r.getCategories() != null) {
+            // no per-category input types from the provider: text, plus image when the input carried images
+            List<String> types = multimodal ? List.of("text", "image") : List.of("text");
+            r.getCategories().keySet().forEach(k -> applied.put(k, types));
+        }
+        m.put("category_applied_input_types", applied);
         return m;
     }
 

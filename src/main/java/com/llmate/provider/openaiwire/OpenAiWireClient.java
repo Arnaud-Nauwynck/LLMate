@@ -41,7 +41,7 @@ final class OpenAiWireClient {
     }
 
     private static final java.util.regex.Pattern AZURE_DEPLOYMENT_PATH = java.util.regex.Pattern.compile(
-            "^/(chat/completions|completions|embeddings|images/(generations|edits)|audio/(speech|transcriptions|translations))(/.*)?$");
+            "^/(chat/completions|completions|embeddings|moderations|images/(generations|edits)|audio/(speech|transcriptions|translations))(/.*)?$");
 
     /** The URL of an OpenAI path: as is for OpenAI, the Azure layout with {@code api-version} for Azure. */
     String url(String path, String query) {

@@ -153,10 +153,24 @@ public class GenericOpenAiCompatibleAdapter extends OpenAiCompatibleProviderAdap
 
   @Override
   public Set<LlmCapability> capabilities() {
-    return imageModel == null
-        ? Set.of(LlmCapability.CHAT, LlmCapability.STREAMING, LlmCapability.EMBEDDINGS, LlmCapability.AUDIO_TRANSCRIPTION)
-        : Set.of(LlmCapability.CHAT, LlmCapability.STREAMING, LlmCapability.EMBEDDINGS, LlmCapability.AUDIO_TRANSCRIPTION,
-            LlmCapability.IMAGE_GENERATION);
+    var caps = new java.util.HashSet<>(Set.of(LlmCapability.CHAT, LlmCapability.STREAMING, LlmCapability.EMBEDDINGS,
+        LlmCapability.AUDIO_TRANSCRIPTION));
+    if (imageModel != null) {
+      caps.add(LlmCapability.IMAGE_GENERATION);
+    }
+    if (azure) {
+      caps.add(LlmCapability.MODERATION);
+    }
+    return Set.copyOf(caps);
+  }
+
+  /** Azure moderation ({@code /openai/deployments/{model}/moderations}, omni-moderation), text or image parts. */
+  @Override
+  public com.llmate.model.LlmModerationResponse moderate(com.llmate.model.LlmModerationRequest request) {
+    if (!azure) {
+      return super.moderate(request);
+    }
+    return detailWire.moderate(request);
   }
 
   /** Audio translation to English text ({@code /audio/translations}) on the deployment's endpoint. */

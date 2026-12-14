@@ -560,25 +560,14 @@ public class OpenAiResponsesController {
 
     @GetMapping("/responses/{id}/input_items")
     public ResponseEntity<Object> inputItems(@PathVariable String id, @RequestParam(defaultValue = "20") int limit,
-            @RequestParam(defaultValue = "desc") String order, jakarta.servlet.http.HttpServletRequest http) {
+            @RequestParam(defaultValue = "desc") String order, @RequestParam(required = false) String after,
+            @RequestParam(required = false) String before, jakarta.servlet.http.HttpServletRequest http) {
         return upstream("GET", id, "/input_items", http.getQueryString())
-                .orElseGet(() -> ResponseEntity.ok(localInputItems(id, limit, order)));
+                .orElseGet(() -> ResponseEntity.ok(localInputItems(id, limit, order, after, before)));
     }
 
-    private Map<String, Object> localInputItems(String id, int limit, String order) {
-        List<Map<String, Object>> items = new ArrayList<>(entry(id).inputItems());
-        if ("desc".equalsIgnoreCase(order)) {
-            Collections.reverse(items);
-        }
-        boolean more = items.size() > limit;
-        List<Map<String, Object>> page = items.subList(0, Math.max(0, Math.min(limit, items.size())));
-        Map<String, Object> out = new LinkedHashMap<>();
-        out.put("object", "list");
-        out.put("data", page);
-        out.put("first_id", page.isEmpty() ? null : page.get(0).get("id"));
-        out.put("last_id", page.isEmpty() ? null : page.get(page.size() - 1).get("id"));
-        out.put("has_more", more);
-        return out;
+    private Map<String, Object> localInputItems(String id, int limit, String order, String after, String before) {
+        return OpenAiListPagination.page(entry(id).inputItems(), limit, order, after, before);
     }
 
     /** Prompt size of the request that {@code POST /responses} would send (estimate, like the context-window check). */
@@ -605,13 +594,20 @@ public class OpenAiResponsesController {
         return c instanceof Map<?, ?> m && m.get("id") != null ? m.get("id").toString() : null;
     }
 
+    /** Stored item types {@link #addItem} turns into chat messages. */
+    private static final Set<String> REPLAYED_TYPES = Set.of("message", "function_call", "custom_tool_call",
+            "function_call_output", "custom_tool_call_output");
+
     /** Conversation items as chat messages. */
     private List<Map<String, Object>> conversationHistory(String id) {
         var c = conversations.load(id).orElseThrow(
                 () -> new OpenAiController.OpenAiNotFound("Conversation with id '" + id + "' not found.", "conversation"));
         List<Map<String, Object>> out = new ArrayList<>();
         for (Map<String, Object> item : c.items()) {
-            addItem(out, item);
+            // stored items of other types (reasoning, mcp_call, ...) are kept for the client, not replayed to the model
+            if (REPLAYED_TYPES.contains(item.get("type"))) {
+                addItem(out, item);
+            }
         }
         return out;
     }

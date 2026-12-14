@@ -1,19 +1,20 @@
 package com.llmate.openai;
 
+import jakarta.servlet.http.HttpServletRequest;
 import org.springframework.web.bind.annotation.*;
 
 import java.util.*;
 
 /**
  * OpenAI Conversations API ({@code /v1/conversations}): durable item lists that {@code POST /v1/responses} reads and
- * extends through its {@code conversation} parameter. Items are kept as typed Responses items ({@code message},
- * {@code function_call}, {@code function_call_output}); anything else is refused.
+ * extends through its {@code conversation} parameter. Items are kept as typed Responses items. Types the Responses
+ * bridge replays ({@code message}, {@code function_call}, {@code function_call_output}, ...) are interpreted when
+ * history is built; every other type ({@code reasoning}, {@code mcp_call}, {@code file_search_call}, ...) is stored
+ * opaquely with its id and returned as-is, never refused.
  */
 @RestController
 @RequestMapping("/v1/conversations")
 public class OpenAiConversationsController {
-
-    private static final Set<String> ITEM_TYPES = Set.of("message", "function_call", "function_call_output");
 
     private final ConversationStore store;
 
@@ -55,7 +56,9 @@ public class OpenAiConversationsController {
     }
 
     @PostMapping("/{id}/items")
-    public Map<String, Object> addItems(@PathVariable String id, @RequestBody Map<String, Object> body) {
+    public Map<String, Object> addItems(@PathVariable String id, @RequestBody Map<String, Object> body,
+            HttpServletRequest http) {
+        checkInclude(http);
         ConversationStore.Conversation c = conv(id);
         List<Map<String, Object>> added = withIds(body.get("items"));
         if (added.isEmpty()) {
@@ -68,24 +71,15 @@ public class OpenAiConversationsController {
 
     @GetMapping("/{id}/items")
     public Map<String, Object> items(@PathVariable String id, @RequestParam(defaultValue = "20") int limit,
-            @RequestParam(defaultValue = "desc") String order, @RequestParam(required = false) String after) {
-        List<Map<String, Object>> all = new ArrayList<>(conv(id).items());
-        if ("desc".equalsIgnoreCase(order)) {
-            Collections.reverse(all);
-        }
-        if (after != null) {
-            int i = indexOf(all, after);
-            if (i < 0) {
-                throw new OpenAiController.OpenAiBadRequest("Item with id '" + after + "' not found.", "after", null);
-            }
-            all = new ArrayList<>(all.subList(i + 1, all.size()));
-        }
-        int n = Math.max(1, Math.min(limit, 100));
-        return list(all.subList(0, Math.min(n, all.size())), all.size() > n);
+            @RequestParam(defaultValue = "desc") String order, @RequestParam(required = false) String after,
+            @RequestParam(required = false) String before, HttpServletRequest http) {
+        checkInclude(http);
+        return OpenAiListPagination.page(conv(id).items(), limit, order, after, before);
     }
 
     @GetMapping("/{id}/items/{itemId}")
-    public Map<String, Object> item(@PathVariable String id, @PathVariable String itemId) {
+    public Map<String, Object> item(@PathVariable String id, @PathVariable String itemId, HttpServletRequest http) {
+        checkInclude(http);
         List<Map<String, Object>> all = conv(id).items();
         int i = indexOf(all, itemId);
         if (i < 0) {
@@ -106,28 +100,53 @@ public class OpenAiConversationsController {
         return ConversationStore.object(c);
     }
 
-    private static int indexOf(List<Map<String, Object>> items, String id) {
-        for (int i = 0; i < items.size(); i++) {
-            if (id.equals(items.get(i).get("id"))) {
-                return i;
+    /**
+     * {@code include} values of the item endpoints (the spec's {@code IncludeEnum}). Stored items are returned in full,
+     * so a value adds nothing; an unknown value is a 400 in the OpenAI shape. Sent as {@code include} or {@code include[]}.
+     */
+    static final Set<String> INCLUDE_VALUES = Set.of("file_search_call.results", "web_search_call.results",
+            "web_search_call.action.sources", "message.input_image.image_url", "computer_call_output.output.image_url",
+            "code_interpreter_call.outputs", "reasoning.encrypted_content", "message.output_text.logprobs");
+
+    static void checkInclude(HttpServletRequest http) {
+        for (String name : List.of("include", "include[]")) {
+            String[] values = http.getParameterValues(name);
+            for (String v : values == null ? new String[0] : values) {
+                if (!INCLUDE_VALUES.contains(v)) {
+                    throw new OpenAiController.OpenAiBadRequest("Invalid value: '" + v + "'. Supported values are: "
+                            + String.join(", ", new TreeSet<>(INCLUDE_VALUES)) + ".", "include", "invalid_value");
+                }
             }
         }
-        return -1;
+    }
+
+    private static int indexOf(List<Map<String, Object>> items, String id) {
+        return OpenAiListPagination.indexOf(items, id);
     }
 
     private static Map<String, Object> list(List<Map<String, Object>> page, boolean more) {
-        Map<String, Object> out = new LinkedHashMap<>();
-        out.put("object", "list");
-        out.put("data", new ArrayList<>(page));
-        out.put("first_id", page.isEmpty() ? null : page.get(0).get("id"));
-        out.put("last_id", page.isEmpty() ? null : page.get(page.size() - 1).get("id"));
-        out.put("has_more", more);
-        return out;
+        return OpenAiListPagination.envelope(page, more);
     }
 
     @SuppressWarnings("unchecked")
     private static Map<String, Object> metadata(Object o) {
         return o instanceof Map<?, ?> m ? new LinkedHashMap<>((Map<String, Object>) m) : Map.of();
+    }
+
+    /** Id prefix of OpenAI's Responses items; {@code item_} for types without a known one. */
+    private static String idPrefix(String type) {
+        return switch (type) {
+            case "message" -> "msg_";
+            case "function_call" -> "fc_";
+            case "function_call_output" -> "fco_";
+            case "custom_tool_call" -> "ctc_";
+            case "reasoning" -> "rs_";
+            case "file_search_call" -> "fs_";
+            case "web_search_call" -> "ws_";
+            case "image_generation_call" -> "ig_";
+            case "mcp_call", "mcp_list_tools", "mcp_approval_request" -> "mcp_";
+            default -> "item_";
+        };
     }
 
     /** Items as accepted on input, normalised (typed, with an id and a content-part array). */
@@ -143,13 +162,9 @@ public class OpenAiConversationsController {
             }
             Map<String, Object> m = new LinkedHashMap<>((Map<String, Object>) raw);
             String type = m.get("type") instanceof String t ? t : "message";
-            if (!ITEM_TYPES.contains(type)) {
-                throw new OpenAiController.OpenAiBadRequest("item type '" + type + "' is not supported", "items", "unsupported_parameter");
-            }
             m.put("type", type);
             if (!(m.get("id") instanceof String)) {
-                m.put("id", (switch (type) { case "message" -> "msg_"; case "function_call" -> "fc_"; default -> "fco_"; })
-                        + UUID.randomUUID().toString().replace("-", ""));
+                m.put("id", idPrefix(type) + UUID.randomUUID().toString().replace("-", ""));
             }
             if ("message".equals(type) && m.get("content") instanceof String text) {
                 m.put("content", List.of(Map.of("type", "assistant".equals(m.get("role")) ? "output_text" : "input_text", "text", text)));

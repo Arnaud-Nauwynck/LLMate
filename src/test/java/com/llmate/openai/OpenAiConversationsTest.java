@@ -70,4 +70,74 @@ class OpenAiConversationsTest {
                 .content("{\"model\":\"a/m\",\"conversation\":\"" + id + "\",\"input\":\"x\"}"))
                 .andExpect(status().isNotFound());
     }
+
+    @Test
+    void everyItemTypeIsStoredAndOnlyReplayableTypesReachTheModel() throws Exception {
+        var f = RouterTestSupportAccess.scripted("a", "hello");
+        var conversations = new ConversationStore();
+        MockMvc m = MockMvcBuilders.standaloneSetup(
+                        new OpenAiConversationsController(conversations),
+                        new OpenAiResponsesController(f.gateway(), new ResponseStore(), conversations))
+                .setControllerAdvice(new OpenAiExceptionHandler()).build();
+
+        String created = m.perform(post("/v1/conversations").contentType(J).content(
+                "{\"items\":[{\"type\":\"message\",\"role\":\"user\",\"content\":\"hi\"},"
+                + "{\"type\":\"reasoning\",\"summary\":[]},"
+                + "{\"type\":\"mcp_call\",\"name\":\"search\",\"server_label\":\"docs\"}]}"))
+                .andExpect(status().isOk()).andReturn().getResponse().getContentAsString();
+        String id = JsonPath.read(created, "$.id");
+
+        String items = m.perform(get("/v1/conversations/" + id + "/items").param("order", "asc"))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.data.length()").value(3))
+                .andExpect(jsonPath("$.data[1].type").value("reasoning"))
+                .andExpect(jsonPath("$.data[1].id").value(org.hamcrest.Matchers.startsWith("rs_")))
+                .andExpect(jsonPath("$.data[2].type").value("mcp_call"))
+                .andExpect(jsonPath("$.data[2].server_label").value("docs"))
+                .andReturn().getResponse().getContentAsString();
+        String mcpId = JsonPath.read(items, "$.data[2].id");
+        m.perform(get("/v1/conversations/" + id + "/items/" + mcpId)).andExpect(status().isOk())
+                .andExpect(jsonPath("$.name").value("search"));
+        m.perform(post("/v1/conversations/" + id + "/items").contentType(J)
+                .content("{\"items\":[{\"type\":\"file_search_call\",\"status\":\"completed\"}]}"))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.data[0].id").value(org.hamcrest.Matchers.startsWith("fs_")));
+
+        var started = m.perform(post("/v1/responses").contentType(J)
+                .content("{\"model\":\"a/m\",\"conversation\":\"" + id + "\",\"input\":\"again\"}"))
+                .andExpect(request().asyncStarted()).andReturn();
+        m.perform(asyncDispatch(started)).andExpect(status().isOk());
+        assertThat(f.lastRequest().getMessages()).extracting(x -> x.getContent()).containsExactly("hi", "again");
+    }
+
+    @Test
+    void includeIsAcceptedOnTheItemEndpointsAndAnUnknownValueIs400() throws Exception {
+        var conversations = new ConversationStore();
+        MockMvc m = MockMvcBuilders.standaloneSetup(new OpenAiConversationsController(conversations))
+                .setControllerAdvice(new OpenAiExceptionHandler()).build();
+        String created = m.perform(post("/v1/conversations").contentType(J).content(
+                "{\"items\":[{\"type\":\"message\",\"role\":\"user\",\"content\":\"hi\"}]}"))
+                .andExpect(status().isOk()).andReturn().getResponse().getContentAsString();
+        String id = JsonPath.read(created, "$.id");
+
+        // known values (repeated or bracketed) are accepted and the stored item comes back in full
+        String items = m.perform(get("/v1/conversations/" + id + "/items").param("include", "message.output_text.logprobs")
+                .param("include[]", "reasoning.encrypted_content"))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.data.length()").value(1))
+                .andReturn().getResponse().getContentAsString();
+        String itemId = JsonPath.read(items, "$.data[0].id");
+        m.perform(get("/v1/conversations/" + id + "/items/" + itemId).param("include", "file_search_call.results"))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.content[0].text").value("hi"));
+        m.perform(post("/v1/conversations/" + id + "/items").param("include", "web_search_call.action.sources").contentType(J)
+                .content("{\"items\":[{\"type\":\"message\",\"role\":\"user\",\"content\":\"more\"}]}"))
+                .andExpect(status().isOk());
+
+        // an unknown value is refused in the OpenAI shape, on each of the three endpoints
+        m.perform(get("/v1/conversations/" + id + "/items").param("include", "nope"))
+                .andExpect(status().isBadRequest()).andExpect(jsonPath("$.error.param").value("include"))
+                .andExpect(jsonPath("$.error.code").value("invalid_value"));
+        m.perform(get("/v1/conversations/" + id + "/items/" + itemId).param("include", "nope"))
+                .andExpect(status().isBadRequest());
+        m.perform(post("/v1/conversations/" + id + "/items").param("include", "nope").contentType(J)
+                .content("{\"items\":[{\"type\":\"message\",\"role\":\"user\",\"content\":\"x\"}]}"))
+                .andExpect(status().isBadRequest());
+    }
 }

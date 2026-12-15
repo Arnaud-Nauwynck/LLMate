@@ -49,6 +49,13 @@ public class McpClient {
         return name;
     }
 
+    /** A client for the same server whose requests also carry {@code extra} headers (they win over the server's own). */
+    public McpClient withExtraHeaders(Map<String, String> extra) {
+        Map<String, String> merged = new LinkedHashMap<>(headers);
+        merged.putAll(extra);
+        return new McpClient(name, url, merged, timeout);
+    }
+
     @SuppressWarnings("unchecked")
     public synchronized List<Tool> listTools() {
         init();

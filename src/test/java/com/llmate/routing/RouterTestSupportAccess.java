@@ -78,12 +78,50 @@ public final class RouterTestSupportAccess {
         return of(a);
     }
 
+    /** Streamed: the first round streams the tool call {@code name(arguments)}; the second streams {@code deltas}. */
+    public static Fixture streamingToolThenText(String id, String name, String arguments, String... deltas) {
+        return streamingToolThenDeltas(id, name, arguments, 0, deltas);
+    }
+
+    /** A streamed answer that asks for all the given tool calls in one chunk, then streams the deltas as the text answer. */
+    public static Fixture streamingToolCallsThenText(String id, List<com.llmate.model.LlmToolCall> calls, String... deltas) {
+        var a = new RouterTestSupport.FakeAdapter(id)
+                .thenStream(() -> reactor.core.publisher.Flux.just(
+                        new com.llmate.model.LlmStreamChunk("s", id, "m", null, false, null, null, calls, null),
+                        com.llmate.model.LlmStreamChunk.done("s", id, "m", com.llmate.model.LlmUsage.empty())))
+                .thenStream(() -> RouterTestSupport.tokens(id, deltas));
+        return of(a);
+    }
+
+    /** As {@link #streamingToolThenText}, with {@code gapMillis} between the answer deltas. */
+    public static Fixture streamingToolThenDeltas(String id, String name, String arguments, long gapMillis, String... deltas) {
+        var call = new com.llmate.model.LlmToolCall("call_1", name, arguments);
+        var a = new RouterTestSupport.FakeAdapter(id)
+                .thenStream(() -> reactor.core.publisher.Flux.just(
+                        new com.llmate.model.LlmStreamChunk("s", id, "m", null, false, null, null, List.of(call), null),
+                        com.llmate.model.LlmStreamChunk.done("s", id, "m", com.llmate.model.LlmUsage.empty())))
+                .thenStream(() -> {
+                    var f = RouterTestSupport.tokens(id, deltas);
+                    return gapMillis <= 0 ? f : f.delayElements(java.time.Duration.ofMillis(gapMillis));
+                });
+        return of(a);
+    }
+
     /** Every answer is the same tool call {@code name(arguments)}: the last scripted behaviour repeats. */
     public static Fixture scriptedToolAlways(String id, String name, String arguments) {
         var call = new com.llmate.model.LlmToolCall("call_1", name, arguments);
         var a = new RouterTestSupport.FakeAdapter(id).then(() -> new com.llmate.model.LlmChatResponse("id", id, "m",
                 List.of(new com.llmate.model.LlmChoice(0, new com.llmate.model.LlmMessage(com.llmate.model.MessageRole.ASSISTANT,
                         "", List.of(call), null, null), "tool_calls")), com.llmate.model.LlmUsage.of(1, 1), java.time.Instant.now()));
+        return of(a);
+    }
+
+    /** First answer asks for the given tool calls in one answer, the second one is {@code text}. */
+    public static Fixture scriptedToolCallsThenText(String id, List<com.llmate.model.LlmToolCall> calls, String text) {
+        var a = new RouterTestSupport.FakeAdapter(id).then(() -> new com.llmate.model.LlmChatResponse("id", id, "m",
+                List.of(new com.llmate.model.LlmChoice(0, new com.llmate.model.LlmMessage(com.llmate.model.MessageRole.ASSISTANT,
+                        "", calls, null, null), "tool_calls")), com.llmate.model.LlmUsage.of(1, 1), java.time.Instant.now()))
+                .thenOk(text);
         return of(a);
     }
 

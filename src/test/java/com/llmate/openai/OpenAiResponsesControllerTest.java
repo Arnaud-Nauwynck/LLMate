@@ -221,9 +221,39 @@ class OpenAiResponsesControllerTest {
         assertThat((String) com.jayway.jsonpath.JsonPath.read(out, "$.output[1].content[0].text")).isEqualTo("Paris");
         assertThat((String) com.jayway.jsonpath.JsonPath.read(out, "$.output[1].content[0].annotations[0].type")).isEqualTo("file_citation");
         assertThat(f.lastRequest().getMessages()).extracting(x -> x.getContent()).anyMatch(t -> t != null && t.contains("Paris."));
-        m.perform(post("/v1/responses").contentType(MediaType.APPLICATION_JSON)
-                .content("{\"model\":\"a/m\",\"input\":\"x\",\"background\":true,\"tools\":[{\"type\":\"file_search\"}]}"))
-                .andExpect(status().isBadRequest());
+    }
+
+    @Test
+    void backgroundFileSearchIsQueuedThenCompletedWithItsSearch() throws Exception {
+        var f = RouterTestSupportAccess.scriptedToolThenText("a", OpenAiResponsesController.FILE_SEARCH_FN,
+                "{\"queries\":[\"capital france\"]}", "Paris");
+        var rag = new com.llmate.rag.LlmRagService(f.registry());
+        rag.ingest("doc1", "Geo", "The capital of France is Paris.");
+        var c = new OpenAiResponsesController(f.gateway());
+        c.setRag(rag);
+        MockMvc m = MockMvcBuilders.standaloneSetup(c).setControllerAdvice(new OpenAiExceptionHandler()).build();
+        var started = m.perform(post("/v1/responses").contentType(MediaType.APPLICATION_JSON)
+                .content("{\"model\":\"a/m\",\"input\":\"capital?\",\"background\":true,"
+                        + "\"tools\":[{\"type\":\"file_search\",\"vector_store_ids\":[\"vs_1\"]}]}"))
+                .andReturn();
+        String first = started.getRequest().isAsyncStarted()
+                ? m.perform(asyncDispatch(started)).andReturn().getResponse().getContentAsString()
+                : started.getResponse().getContentAsString();
+        String id = com.jayway.jsonpath.JsonPath.read(first, "$.id");
+        String last = "";
+        for (int i = 0; i < 100; i++) {
+            last = m.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get("/v1/responses/" + id))
+                    .andReturn().getResponse().getContentAsString();
+            if ("completed".equals(com.jayway.jsonpath.JsonPath.read(last, "$.status"))) {
+                break;
+            }
+            Thread.sleep(50);
+        }
+        assertThat((String) com.jayway.jsonpath.JsonPath.read(last, "$.status")).isEqualTo("completed");
+        assertThat((Boolean) com.jayway.jsonpath.JsonPath.read(last, "$.background")).isTrue();
+        List<String> types = com.jayway.jsonpath.JsonPath.read(last, "$.output[*].type");
+        assertThat(types).containsExactly("file_search_call", "message");
+        assertThat((String) com.jayway.jsonpath.JsonPath.read(last, "$.output[1].content[0].text")).isEqualTo("Paris");
     }
 
     @Test

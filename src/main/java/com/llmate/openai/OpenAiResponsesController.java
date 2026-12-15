@@ -84,6 +84,7 @@ public class OpenAiResponsesController {
         }
         String convId = conversationId(body);
         List<Map<String, Object>> history = convId != null ? conversationHistory(convId) : historyOf(body);
+        List<Decision> decisions = decisions(body, history);
         Map<String, Object> chatBody = toChatBody(body, history);
         LlmChatRequest req = OpenAiController.toChatRequest(chatBody, headers);
         boolean truncate = "auto".equals(body.get("truncation"));
@@ -112,24 +113,34 @@ public class OpenAiResponsesController {
             }
         };
         if (hasMcp(body)) {
-            if (Boolean.TRUE.equals(body.get("background")) || hasFileSearch(body)) {
-                throw new OpenAiController.OpenAiBadRequest("'mcp' tools are not supported with 'background' or 'file_search'",
+            if (hasFileSearch(body)) {
+                throw new OpenAiController.OpenAiBadRequest("'mcp' tools are not supported with 'file_search'",
                         "tools", "unsupported_parameter");
             }
             if (mcp == null) {
                 throw new OpenAiController.OpenAiBadRequest("'mcp' tools need llmate.mcp.servers", "tools", "unsupported_parameter");
             }
-            return Mono.fromCallable(() -> asStream(mcpLoop(body, chatBody, headers, respId, saver), stream))
+            if (Boolean.TRUE.equals(body.get("background"))) {
+                return backgroundTool(body, inputs, respId, () -> mcpLoop(body, chatBody, headers, respId,
+                        backgroundSaver(respId, saver), List.of()));
+            }
+            if (stream) {
+                return Mono.fromCallable(() -> mcpSetup(body, chatBody))
+                        .subscribeOn(reactor.core.scheduler.Schedulers.boundedElastic())
+                        .map(setup -> ResponseEntity.ok().contentType(MediaType.TEXT_EVENT_STREAM).<Object>body(
+                                mcpStream(setup, body, chatBody, headers, respId, saver, decisions)));
+            }
+            return Mono.fromCallable(() -> mcpLoop(body, chatBody, headers, respId, saver, decisions))
                     .subscribeOn(reactor.core.scheduler.Schedulers.boundedElastic());
         }
         if (hasFileSearch(body)) {
-            if (Boolean.TRUE.equals(body.get("background"))) {
-                throw new OpenAiController.OpenAiBadRequest("'file_search' is not supported with 'background'",
-                        "tools", "unsupported_parameter");
-            }
             if (rag == null) {
                 throw new OpenAiController.OpenAiBadRequest("'file_search' needs the RAG service (llmate.rag.enabled=true)",
                         "tools", "unsupported_parameter");
+            }
+            if (Boolean.TRUE.equals(body.get("background"))) {
+                return backgroundTool(body, inputs, respId, () -> fileSearch(body, chatBody, req, headers, respId,
+                        backgroundSaver(respId, saver)));
             }
             return Mono.fromCallable(() -> asStream(fileSearch(body, chatBody, req, headers, respId, saver), stream))
                     .subscribeOn(reactor.core.scheduler.Schedulers.boundedElastic());
@@ -268,18 +279,388 @@ public class OpenAiResponsesController {
                 .contentType(MediaType.APPLICATION_JSON).<Object>body(resp);
     }
 
-    private record McpBinding(com.llmate.mcp.McpClient client, String tool, String label) {
+    private record McpBinding(com.llmate.mcp.McpClient client, String tool, String label, boolean approval) {
     }
 
     /**
-     * Gateway-executed {@code mcp} tools (LiteLLM {@code litellm_proxy_mcp_handler}): the tools of the selected servers are offered
-     * as functions {@code <server>__<tool>}; calls to them are run here and fed back until the model answers (at most
-     * {@code llmate.mcp.max-rounds} model calls). Output: {@code mcp_list_tools} per server, {@code mcp_call} per call, then the
-     * answer. Only {@code require_approval:"never"} is accepted. Usage is that of the last model call.
+     * Whether a tool needs the client's approval, from the {@code require_approval} of its {@code mcp} tool: {@code "always"}
+     * (the default when absent) asks for every tool, {@code "never"} for none; the object form {@code {"never":{"tool_names":[..]}}}
+     * (optionally with {@code "always"}) exempts the listed tools, every other tool asks as by default.
+     */
+    static boolean needsApproval(Object requireApproval, String tool) {
+        if (requireApproval instanceof String s) {
+            return !"never".equals(s);
+        }
+        if (requireApproval instanceof Map<?, ?> m) {
+            return !listedIn(m.get("never"), tool);
+        }
+        return true;
+    }
+
+    private static boolean listedIn(Object rule, String tool) {
+        return rule instanceof Map<?, ?> r && r.get("tool_names") instanceof List<?> names && names.contains(tool);
+    }
+
+    /** {@code require_approval} values the gateway understands: "always", "never", or an object with those keys only. */
+    static boolean validRequireApproval(Object ra) {
+        return ra == null || "always".equals(ra) || "never".equals(ra)
+                || (ra instanceof Map<?, ?> m && m.keySet().stream().allMatch(k -> "always".equals(k) || "never".equals(k)));
+    }
+
+    /** An answer to a pending {@code mcp_approval_request}: the call runs when approved, else the model is told it was refused. */
+    private record Decision(LlmToolCall call, boolean approved) {
+    }
+
+    /**
+     * The {@code mcp_approval_response} input items of the request, answered against the calls the previous turn left pending
+     * ({@link #pendingApprovals}). Every pending request must be answered; an answer to anything else is a 400.
+     */
+    static List<Decision> decisions(Map<String, Object> body, List<Map<String, Object>> history) {
+        List<Map<String, Object>> answers = new ArrayList<>();
+        if (body.get("input") instanceof List<?> l) {
+            for (Object o : l) {
+                if (o instanceof Map<?, ?> m && "mcp_approval_response".equals(m.get("type"))) {
+                    answers.add(castMap(m));
+                }
+            }
+        }
+        if (answers.isEmpty()) {
+            if (!pendingApprovals(history).isEmpty()) {
+                throw new OpenAiController.OpenAiBadRequest("the previous response waits for mcp_approval_response items for its"
+                        + " mcp_approval_request items", "input", "invalid_value");
+            }
+            return List.of();
+        }
+        if (!hasMcp(body)) {
+            throw new OpenAiController.OpenAiBadRequest("'mcp_approval_response' needs the 'mcp' tools of the request", "input",
+                    "unsupported_parameter");
+        }
+        Map<String, LlmToolCall> pending = pendingApprovals(history);
+        List<Decision> out = new ArrayList<>();
+        Set<String> answered = new java.util.HashSet<>();
+        for (Map<String, Object> a : answers) {
+            String id = String.valueOf(a.get("approval_request_id"));
+            if (!(a.get("approve") instanceof Boolean approve)) {
+                throw new OpenAiController.OpenAiBadRequest("mcp_approval_response needs a boolean 'approve'", "input", "invalid_value");
+            }
+            if (!pending.containsKey(id) || !answered.add(id)) {
+                throw new OpenAiController.OpenAiBadRequest("no pending mcp approval request '" + id + "'", "input", "invalid_value");
+            }
+            out.add(new Decision(pending.get(id), approve));
+        }
+        if (answered.size() != pending.size()) {
+            throw new OpenAiController.OpenAiBadRequest("every pending mcp approval request needs an mcp_approval_response",
+                    "input", "invalid_value");
+        }
+        return out;
+    }
+
+    @SuppressWarnings("unchecked")
+    private static Map<String, Object> castMap(Map<?, ?> m) {
+        return (Map<String, Object>) m;
+    }
+
+    /**
+     * The calls the previous turn stopped for approval: the tool calls of its last message whose ids are approval request ids
+     * ({@code mcpr_…}). Keyed by that id.
      */
     @SuppressWarnings("unchecked")
-    private ResponseEntity<Object> mcpLoop(Map<String, Object> body, Map<String, Object> chatBody, Map<String, String> headers,
-            String respId, Saver saver) {
+    static Map<String, LlmToolCall> pendingApprovals(List<Map<String, Object>> history) {
+        Map<String, LlmToolCall> out = new LinkedHashMap<>();
+        Map<String, Object> last = history.isEmpty() ? null : history.get(history.size() - 1);
+        if (last != null && "assistant".equals(last.get("role")) && last.get("tool_calls") instanceof List<?> tcs) {
+            for (Object o : tcs) {
+                Map<String, Object> tc = (Map<String, Object>) o;
+                String id = String.valueOf(tc.get("id"));
+                if (id.startsWith("mcpr_")) {
+                    Map<String, Object> fn = (Map<String, Object>) tc.get("function");
+                    out.put(id, new LlmToolCall(id, String.valueOf(fn.get("name")), String.valueOf(fn.get("arguments"))));
+                }
+            }
+        }
+        return out;
+    }
+
+    /** An {@code mcp_approval_request} item: the gateway did not run this call, the client must approve it. */
+    private Map<String, Object> approvalRequest(String id, McpBinding b, LlmToolCall c) {
+        Map<String, Object> item = new LinkedHashMap<>();
+        item.put("id", id);
+        item.put("type", "mcp_approval_request");
+        item.put("server_label", b.label());
+        item.put("name", b.tool());
+        item.put("arguments", c.arguments() == null ? "{}" : c.arguments());
+        // the name the model called (server name + tool): a conversation replays the pending call under it (LLMate_work-4t4)
+        item.put("llmate_call_name", b.client().name() + "__" + b.tool());
+        return item;
+    }
+
+    /**
+     * Answers to the approval requests of the previous turn: approved calls run (their {@code mcp_call} items go to {@code emit}),
+     * refused ones are reported as refused. Their tool messages join the chat body, so the stored transcript keeps the exchange.
+     */
+    private static void applyDecisions(List<Decision> decisions, Map<String, McpBinding> bindings, Map<String, Object> chatBody,
+            java.util.function.Consumer<Map<String, Object>> emit) {
+        List<Map<String, Object>> sent = new ArrayList<>((List<Map<String, Object>>) chatBody.get("messages"));
+        List<LlmToolCall> auto = decisions.isEmpty() ? List.of() : autoPending(sent, bindings);
+        for (Decision d : decisions) {
+            McpBinding b = bindings.get(d.call().name());
+            String result;
+            if (!d.approved()) {
+                result = "The tool call was refused by the client and was not run.";
+            } else if (b == null) {
+                result = "Error: the tool is not offered by this request.";
+            } else {
+                ToolRun run = runTool(b, d.call());
+                emit.accept(mcpCallItem(b, d.call(), run));
+                result = run.text();
+            }
+            Map<String, Object> tool = msg("tool", result);
+            tool.put("tool_call_id", d.call().id());
+            sent.add(tool);
+        }
+        for (LlmToolCall c : auto) {
+            // the auto-approved calls left pending with the approval items: they run now, as the approved ones do
+            McpBinding b = bindings.get(c.name());
+            ToolRun run = runTool(b, c);
+            emit.accept(mcpCallItem(b, c, run));
+            Map<String, Object> tool = msg("tool", run.text());
+            tool.put("tool_call_id", c.id());
+            sent.add(tool);
+        }
+        chatBody.put("messages", sent);
+    }
+
+    /**
+     * The auto-approved MCP calls the previous turn left pending with its approval requests: the tool calls of its last message
+     * that are neither {@code mcpr_} ids nor the model's own calls (their names are bound to a tool that needs no approval).
+     */
+    @SuppressWarnings("unchecked")
+    private static List<LlmToolCall> autoPending(List<Map<String, Object>> messages, Map<String, McpBinding> bindings) {
+        List<LlmToolCall> out = new ArrayList<>();
+        Map<String, Object> last = messages.isEmpty() ? null : messages.get(messages.size() - 1);
+        if (last != null && "assistant".equals(last.get("role")) && last.get("tool_calls") instanceof List<?> tcs) {
+            for (Object o : tcs) {
+                Map<String, Object> tc = (Map<String, Object>) o;
+                String id = String.valueOf(tc.get("id"));
+                Map<String, Object> fn = (Map<String, Object>) tc.get("function");
+                String name = String.valueOf(fn.get("name"));
+                McpBinding b = bindings.get(name);
+                if (!id.startsWith("mcpr_") && b != null && !b.approval()) {
+                    out.add(new LlmToolCall(id, name, String.valueOf(fn.get("arguments"))));
+                }
+            }
+        }
+        return out;
+    }
+
+    /**
+     * {@code stream} with {@code mcp} tools: the events come as they happen. Each model round streams through {@link #sse}
+     * with its {@code response.completed} held back, since the round may call tools. MCP calls are taken out of the streamed
+     * chunks: a round that makes them is not final, so its streamed items stay, the calls run (their items are streamed) and
+     * the next round starts. A round without MCP calls, or with the model's own function calls (as in the blocking loop),
+     * ends the stream with {@code response.completed}. A gated call ends it with its {@code mcp_approval_request} items.
+     */
+    private Flux<ServerSentEvent<String>> mcpStream(McpSetup setup, Map<String, Object> body, Map<String, Object> chatBody,
+            Map<String, String> headers, String respId, Saver saver, List<Decision> decisions) {
+        return Flux.create(sink -> reactor.core.scheduler.Schedulers.boundedElastic().schedule(() -> {
+            int[] seq = {0};
+            try {
+                streamRounds(sink, seq, setup, body, chatBody, headers, respId, saver, decisions);
+            } catch (Exception e) {
+                LlmErrorCode code = e instanceof LlmException le ? le.getErrorCode() : LlmErrorCode.LLM_INTERNAL_ERROR;
+                sink.next(ev(seq, "error", fields("code", OpenAiErrors.codeOf(code), "message", String.valueOf(e.getMessage()),
+                        "param", null)));
+            } finally {
+                sink.complete();
+            }
+        }), reactor.core.publisher.FluxSink.OverflowStrategy.BUFFER);
+    }
+
+    @SuppressWarnings("unchecked")
+    private void streamRounds(reactor.core.publisher.FluxSink<ServerSentEvent<String>> sink, int[] seq, McpSetup setup,
+            Map<String, Object> body, Map<String, Object> chatBody, Map<String, String> headers, String respId, Saver saver,
+            List<Decision> decisions) {
+        String requested = String.valueOf(body.get("model"));
+        long created = System.currentTimeMillis() / 1000;
+        Map<String, Object> started = response(body, respId, requested, created, "in_progress", null, List.of(), null);
+        sink.next(ev(seq, "response.created", Map.of("response", started)));
+        sink.next(ev(seq, "response.in_progress", Map.of("response", started)));
+        List<Map<String, Object>> output = new ArrayList<>();
+        java.util.function.Consumer<Map<String, Object>> emit = item -> {
+            List<ServerSentEvent<String>> evs = new ArrayList<>();
+            itemEvents(evs, seq, item, output.size());
+            output.add(item);
+            evs.forEach(sink::next);
+        };
+        setup.listed().forEach(emit);
+        applyDecisions(decisions, setup.bindings(), chatBody, emit);
+        Map<String, Object> chat = new LinkedHashMap<>(chatBody);
+        chat.put("tools", setup.fnTools());
+        List<Map<String, Object>> messages = new ArrayList<>((List<Map<String, Object>>) chatBody.get("messages"));
+        int max = Math.max(1, mcp.maxRounds());
+        Integer cap = maxToolCalls(body);
+        int executed = 0;
+        for (int round = 1; round <= max; round++) {
+            chat.put("messages", messages);
+            if (round == max) {
+                chat.remove("tools");
+                chat.remove("tool_choice");
+            }
+            LlmChatRequest req = OpenAiController.toChatRequest(chat, headers);
+            List<LlmToolCall> mcpCalls = new ArrayList<>();
+            Flux<LlmStreamChunk> chunks = gateway.chatStreamPlan(req).flux()
+                    .map(c -> {
+                        takeMcpCalls(c, setup.bindings(), mcpCalls);
+                        return c;
+                    });
+            int before = output.size();
+            Map<String, Object>[] fin = new Map[1];
+            Saver capture = (resp, answer) -> fin[0] = resp;
+            boolean failed = false;
+            for (ServerSentEvent<String> e : sse(chunks, body, requested, respId, capture, seq, before, output, false).toIterable()) {
+                if ("response.completed".equals(e.event())) {
+                    continue;
+                }
+                failed |= "error".equals(e.event());
+                sink.next(e);
+            }
+            if (failed || fin[0] == null) {
+                return;
+            }
+            List<Map<String, Object>> roundOutput = new ArrayList<>((List<Map<String, Object>>) fin[0].get("output"));
+            List<Map<String, Object>> roundItems = roundOutput.subList(before, roundOutput.size());
+            boolean ownCalls = roundItems.stream()
+                    .anyMatch(i -> "function_call".equals(i.get("type")) || "custom_tool_call".equals(i.get("type")));
+            // a gated call wins over the model's own calls of the round, as in the blocking loop (it must not be dropped)
+            boolean gated = mcpCalls.stream().anyMatch(c -> setup.bindings().get(c.name()).approval());
+            if (mcpCalls.isEmpty() || (!gated && (ownCalls || (cap != null && executed >= cap)))) {
+                Map<String, Object> done = fin[0];
+                if (!gated && !mcpCalls.isEmpty()) {
+                    // the model's own calls end the round for the client; the auto-approved MCP calls of the round run now (as
+                    // in the blocking loop), so they are not dropped. Their mcp_call items are streamed after the round's items.
+                    output.clear();
+                    output.addAll(roundOutput); // the emitted items get the output indexes of the round
+                    for (LlmToolCall c : mcpCalls) {
+                        if (cap != null && executed >= cap) {
+                            break;
+                        }
+                        executed++;
+                        McpBinding b = setup.bindings().get(c.name());
+                        emit.accept(mcpCallItem(b, c, runTool(b, c)));
+                    }
+                    done = new LinkedHashMap<>(fin[0]);
+                    done.put("output", new ArrayList<>(output));
+                }
+                sink.next(ev(seq, "response.completed", Map.of("response", done)));
+                saver.save(done, answerOf(roundOutput));
+                return;
+            }
+            List<LlmToolCall> own = callsOf(roundItems); // before the placeholder removal below shifts roundItems
+            String said = String.valueOf(answerOf(roundItems).get("content"));
+            if (roundItems.size() == 1 && "message".equals(roundItems.get(0).get("type")) && said.isEmpty()) {
+                // the empty placeholder of a round without text: nothing was streamed for it, so it is not kept
+                roundOutput.remove(before);
+            }
+            output.clear();
+            output.addAll(roundOutput);
+            if (gated) {
+                // require_approval: the gated calls wait for the client, as in the blocking loop; the model's own calls of the
+                // round are answered by the client too, so the stored pending answer keeps them with the approval requests
+                List<LlmToolCall> asked = new ArrayList<>(own);
+                for (LlmToolCall c : mcpCalls) {
+                    McpBinding b = setup.bindings().get(c.name());
+                    if (b.approval()) {
+                        String rid = newId("mcpr_");
+                        emit.accept(approvalRequest(rid, b, c));
+                        asked.add(new LlmToolCall(rid, c.name(), c.arguments()));
+                    } else {
+                        asked.add(c); // auto-approved: left pending with the approval items, runs with the answer
+                    }
+                }
+                Map<String, Object> resp = new LinkedHashMap<>(fin[0]);
+                resp.put("output", new ArrayList<>(output));
+                sink.next(ev(seq, "response.completed", Map.of("response", resp)));
+                saver.save(resp, assistantMessage(said, asked));
+                return;
+            }
+            for (LlmToolCall c : mcpCalls) {
+                if (cap != null && executed >= cap) {
+                    break;
+                }
+                executed++;
+                McpBinding b = setup.bindings().get(c.name());
+                ToolRun run = runTool(b, c);
+                emit.accept(mcpCallItem(b, c, run));
+                Map<String, Object> fc = new LinkedHashMap<>();
+                fc.put("type", "function_call");
+                fc.put("call_id", c.id());
+                fc.put("name", c.name());
+                fc.put("arguments", c.arguments());
+                addItem(messages, fc);
+                Map<String, Object> out = new LinkedHashMap<>();
+                out.put("type", "function_call_output");
+                out.put("call_id", c.id());
+                out.put("output", run.text());
+                addItem(messages, out);
+            }
+        }
+        // not reached: the last round has no tools, so it cannot call one
+        Map<String, Object> resp = response(body, respId, requested, created, "completed", null, output, null);
+        sink.next(ev(seq, "response.completed", Map.of("response", resp)));
+        saver.save(resp, answerOf(output));
+    }
+
+    /** Takes the MCP tool calls out of a streamed chunk into {@code into}; the other calls stay on the chunk. */
+    private static void takeMcpCalls(LlmStreamChunk c, Map<String, McpBinding> bindings, List<LlmToolCall> into) {
+        if (c.getToolCalls() == null) {
+            return;
+        }
+        List<LlmToolCall> rest = new ArrayList<>();
+        for (LlmToolCall t : c.getToolCalls()) {
+            if (bindings.containsKey(t.name())) {
+                into.add(t);
+            } else {
+                rest.add(t);
+            }
+        }
+        c.setToolCalls(rest.isEmpty() ? null : rest);
+    }
+
+    /** The outcome of one MCP tool call: the text the model gets, and the error text when the call failed. */
+    private record ToolRun(String text, String error) {
+    }
+
+    private static ToolRun runTool(McpBinding b, LlmToolCall c) {
+        try {
+            Map<String, Object> args = c.arguments() == null || c.arguments().isBlank() ? Map.of()
+                    : MAPPER.readValue(c.arguments(), Map.class);
+            var res = b.client().callTool(b.tool(), args);
+            return new ToolRun(res.text(), res.error() ? res.text() : null);
+        } catch (Exception e) {
+            String error = String.valueOf(e.getMessage());
+            return new ToolRun("Error: " + error, error);
+        }
+    }
+
+    /** The {@code mcp_call} output item of a call that ran. */
+    private static Map<String, Object> mcpCallItem(McpBinding b, LlmToolCall c, ToolRun run) {
+        Map<String, Object> item = new LinkedHashMap<>();
+        item.put("id", newId("mcp_"));
+        item.put("type", "mcp_call");
+        item.put("server_label", b.label());
+        item.put("name", b.tool());
+        item.put("arguments", c.arguments() == null ? "{}" : c.arguments());
+        item.put("output", run.error() == null ? run.text() : null);
+        item.put("error", run.error());
+        return item;
+    }
+
+    /** One request's {@code mcp} tools: the bindings by function name, the function tools offered, the list_tools items. */
+    private record McpSetup(Map<String, McpBinding> bindings, List<Map<String, Object>> fnTools, List<Map<String, Object>> listed) {
+    }
+
+    @SuppressWarnings("unchecked")
+    private McpSetup mcpSetup(Map<String, Object> body, Map<String, Object> chatBody) {
         List<Map<String, Object>> output = new ArrayList<>();
         Map<String, McpBinding> bindings = new LinkedHashMap<>();
         List<Map<String, Object>> fnTools = new ArrayList<>();
@@ -292,8 +673,8 @@ public class OpenAiResponsesController {
                 continue;
             }
             Object ra = t.get("require_approval");
-            if (!"never".equals(ra) && !(ra instanceof Map<?, ?> rm && rm.containsKey("never") && rm.size() == 1)) {
-                throw new OpenAiController.OpenAiBadRequest("mcp tools run in the gateway only with require_approval 'never'",
+            if (!validRequireApproval(ra)) {
+                throw new OpenAiController.OpenAiBadRequest("mcp require_approval must be 'always', 'never' or an object with 'always' / 'never'",
                         "tools", "unsupported_value");
             }
             String url = String.valueOf(t.get("server_url"));
@@ -311,7 +692,9 @@ public class OpenAiResponsesController {
                 at = am.get("tool_names");
             }
             Set<String> allowed = at instanceof List<?> al ? new java.util.HashSet<>(al.stream().map(String::valueOf).toList()) : null;
-            for (var client : targets) {
+            Map<String, String> extra = toolHeaders(t);
+            for (var target : targets) {
+                var client = extra.isEmpty() ? target : target.withExtraHeaders(extra);
                 String label = t.get("server_label") instanceof String s && targets.size() == 1 ? s : client.name();
                 List<Map<String, Object>> listed = new ArrayList<>();
                 for (var tool : client.listTools()) {
@@ -319,7 +702,7 @@ public class OpenAiResponsesController {
                         continue;
                     }
                     String fn = client.name() + "__" + tool.name();
-                    bindings.put(fn, new McpBinding(client, tool.name(), label));
+                    bindings.put(fn, new McpBinding(client, tool.name(), label, needsApproval(ra, tool.name())));
                     Map<String, Object> f = new LinkedHashMap<>();
                     f.put("name", fn);
                     if (tool.description() != null) {
@@ -341,10 +724,31 @@ public class OpenAiResponsesController {
                 output.add(li);
             }
         }
+        return new McpSetup(bindings, fnTools, output);
+    }
+
+    /**
+     * Gateway-executed {@code mcp} tools (LiteLLM {@code litellm_proxy_mcp_handler}): the tools of the selected servers are offered
+     * as functions {@code <server>__<tool>}; calls to them are run here and fed back until the model answers (at most
+     * {@code llmate.mcp.max-rounds} model calls). Output: {@code mcp_list_tools} per server, {@code mcp_call} per call, then the
+     * answer. A call to a tool whose {@code require_approval} asks for approval is not run: the round ends the response with
+     * {@code mcp_approval_request} items (the model's own function calls of that round are returned too). The next request
+     * answers them with {@code mcp_approval_response} items: approved calls run first (their {@code mcp_call} items come
+     * first in the output), refused ones are reported to the model as refused, then the model is called. Usage is that of
+     * the last model call.
+     */
+    @SuppressWarnings("unchecked")
+    private ResponseEntity<Object> mcpLoop(Map<String, Object> body, Map<String, Object> chatBody, Map<String, String> headers,
+            String respId, Saver saver, List<Decision> decisions) {
+        McpSetup setup = mcpSetup(body, chatBody);
+        List<Map<String, Object>> output = setup.listed();
+        Map<String, McpBinding> bindings = setup.bindings();
         Map<String, Object> chat = new LinkedHashMap<>(chatBody);
-        chat.put("tools", fnTools);
+        chat.put("tools", setup.fnTools());
+        applyDecisions(decisions, bindings, chatBody, output::add);
         List<Map<String, Object>> messages = new ArrayList<>((List<Map<String, Object>>) chatBody.get("messages"));
         LlmChatResponse r = null;
+        Map<String, Object> answer = null;
         int max = Math.max(1, mcp.maxRounds());
         Integer cap = maxToolCalls(body);
         int executed = 0;
@@ -357,7 +761,44 @@ public class OpenAiResponsesController {
             r = gateway.chat(OpenAiController.toChatRequest(chat, headers));
             LlmMessage m = r.getChoices() == null || r.getChoices().isEmpty() ? null : r.getChoices().get(0).getMessage();
             List<LlmToolCall> calls = m == null || !m.hasToolCalls() ? List.of() : m.getToolCalls();
+            List<LlmToolCall> gated = calls.stream().filter(c -> bindings.containsKey(c.name()) && bindings.get(c.name()).approval())
+                    .toList();
+            if (!gated.isEmpty()) {
+                // require_approval: none of this round's calls runs; the approval requests end the response. The stored turn
+                // keeps the calls as pending tool calls named by their request ids, which the next request answers.
+                String said = m == null || m.getContent() == null ? "" : m.getContent();
+                List<LlmToolCall> own = calls.stream().filter(c -> !bindings.containsKey(c.name())).toList();
+                if (!own.isEmpty()) {
+                    output.addAll(items(said, own, customToolNames(body)));
+                }
+                List<LlmToolCall> asked = new ArrayList<>(own);
+                for (LlmToolCall c : calls) {
+                    McpBinding b = bindings.get(c.name());
+                    if (b == null) {
+                        continue; // the model's own calls are in asked already
+                    }
+                    if (b.approval()) {
+                        String rid = newId("mcpr_");
+                        output.add(approvalRequest(rid, b, c));
+                        asked.add(new LlmToolCall(rid, c.name(), c.arguments()));
+                    } else {
+                        asked.add(c); // auto-approved: left pending with the approval items, runs with the answer
+                    }
+                }
+                answer = assistantMessage(said, asked);
+                break;
+            }
             if (calls.isEmpty() || calls.stream().anyMatch(c -> !bindings.containsKey(c.name()))) {
+                // the model's own calls end the round for the client; the auto-approved MCP calls of the same round run now
+                // (as on the approval path), so they are not silently dropped
+                for (LlmToolCall c : calls) {
+                    McpBinding b = bindings.get(c.name());
+                    if (b == null || (cap != null && executed >= cap)) {
+                        continue;
+                    }
+                    executed++;
+                    output.add(mcpCallItem(b, c, runTool(b, c)));
+                }
                 List<LlmToolCall> own = calls.stream().filter(c -> !bindings.containsKey(c.name())).toList();
                 output.addAll(items(m == null || m.getContent() == null ? "" : m.getContent(), own, customToolNames(body)));
                 break;
@@ -373,29 +814,8 @@ public class OpenAiResponsesController {
                 }
                 executed++;
                 McpBinding b = bindings.get(c.name());
-                String text;
-                String error = null;
-                try {
-                    Map<String, Object> args = c.arguments() == null || c.arguments().isBlank() ? Map.of()
-                            : MAPPER.readValue(c.arguments(), Map.class);
-                    var res = b.client().callTool(b.tool(), args);
-                    text = res.text();
-                    if (res.error()) {
-                        error = text;
-                    }
-                } catch (Exception e) {
-                    error = String.valueOf(e.getMessage());
-                    text = "Error: " + error;
-                }
-                Map<String, Object> item = new LinkedHashMap<>();
-                item.put("id", newId("mcp_"));
-                item.put("type", "mcp_call");
-                item.put("server_label", b.label());
-                item.put("name", b.tool());
-                item.put("arguments", c.arguments() == null ? "{}" : c.arguments());
-                item.put("output", error == null ? text : null);
-                item.put("error", error);
-                output.add(item);
+                ToolRun run = runTool(b, c);
+                output.add(mcpCallItem(b, c, run));
                 Map<String, Object> fc = new LinkedHashMap<>();
                 fc.put("type", "function_call");
                 fc.put("call_id", c.id());
@@ -405,12 +825,12 @@ public class OpenAiResponsesController {
                 Map<String, Object> out = new LinkedHashMap<>();
                 out.put("type", "function_call_output");
                 out.put("call_id", c.id());
-                out.put("output", text);
+                out.put("output", run.text());
                 addItem(messages, out);
             }
         }
         Map<String, Object> resp = response(body, respId, r.getModel(), seconds(r), "completed", null, output, r.getUsage());
-        saver.save(resp, answerOf(output));
+        saver.save(resp, answer != null ? answer : answerOf(output));
         return OpenAiController.withRateLimit(ResponseEntity.ok(), gateway, r.getServedBy())
                 .contentType(MediaType.APPLICATION_JSON).<Object>body(resp);
     }
@@ -493,6 +913,37 @@ public class OpenAiResponsesController {
 
     /** Background responses being computed on this instance, by id (cancel disposes the call). */
     private final Map<String, reactor.core.Disposable> running = new java.util.concurrent.ConcurrentHashMap<>();
+
+    /**
+     * A background run of a gateway-run tool loop (mcp, file_search): queued at once, run on the background executor, and
+     * stored as {@code completed} (or {@code failed}) with its events, like a plain background call.
+     */
+    private Mono<ResponseEntity<Object>> backgroundTool(Map<String, Object> body, List<Map<String, Object>> inputs, String respId,
+            java.util.function.Supplier<ResponseEntity<Object>> work) {
+        long now = System.currentTimeMillis() / 1000;
+        Map<String, Object> queued = response(body, respId, null, now, "queued", null, List.of(), null);
+        queued.put("background", true);
+        store.save(respId, new ResponseStore.Entry(queued, inputs, List.of()));
+        running.put(respId, Mono.fromCallable(work::get)
+                .subscribeOn(reactor.core.scheduler.Schedulers.boundedElastic())
+                .doFinally(sig -> running.remove(respId))
+                .subscribe(r -> { }, err -> failBackground(body, respId, err, inputs, now)));
+        return Mono.just(ResponseEntity.ok().contentType(MediaType.APPLICATION_JSON).<Object>body(queued));
+    }
+
+    /** The saver of a background tool loop: skipped once cancelled, else marks the response background and stores its events. */
+    private Saver backgroundSaver(String respId, Saver saver) {
+        return (resp, answer) -> {
+            boolean cancelled = store.load(respId).map(e -> "cancelled".equals(e.response().get("status"))).orElse(true);
+            if (cancelled) {
+                return;
+            }
+            resp.put("background", true);
+            // events first: a reader that sees the terminal status must find every event already stored
+            store.saveEvents(respId, toStored(replayEvents(resp)));
+            saver.save(resp, answer);
+        };
+    }
 
     private void finishBackground(Map<String, Object> body, String respId, LlmChatResponse r, Saver saver, long created) {
         boolean cancelled = store.load(respId).map(e -> "cancelled".equals(e.response().get("status"))).orElse(true);
@@ -709,10 +1160,27 @@ public class OpenAiResponsesController {
     private List<Map<String, Object>> conversationHistory(String id) {
         var c = conversations.load(id).orElseThrow(
                 () -> new OpenAiController.OpenAiNotFound("Conversation with id '" + id + "' not found.", "conversation"));
+        // approval requests the conversation has not answered yet: they replay as the calls they ask for, so the
+        // answer (mcp_approval_response) can be matched as it is through previous_response_id (LLMate_work-4t4)
+        Set<String> answered = new java.util.HashSet<>();
+        for (Map<String, Object> item : c.items()) {
+            if ("mcp_approval_response".equals(item.get("type"))) {
+                answered.add(String.valueOf(item.get("approval_request_id")));
+            }
+        }
         List<Map<String, Object>> out = new ArrayList<>();
         for (Map<String, Object> item : c.items()) {
-            // stored items of other types (reasoning, mcp_call, ...) are kept for the client, not replayed to the model
-            if (REPLAYED_TYPES.contains(item.get("type"))) {
+            if ("mcp_approval_request".equals(item.get("type"))) {
+                if (!answered.contains(String.valueOf(item.get("id")))) {
+                    Map<String, Object> call = new LinkedHashMap<>();
+                    call.put("type", "function_call");
+                    call.put("call_id", item.get("id"));
+                    call.put("name", item.get("llmate_call_name") instanceof String n ? n : item.get("name"));
+                    call.put("arguments", item.get("arguments"));
+                    addItem(out, call);
+                }
+            } else if (REPLAYED_TYPES.contains(item.get("type"))) {
+                // stored items of other types (reasoning, mcp_call, ...) are kept for the client, not replayed to the model
                 addItem(out, item);
             }
         }
@@ -737,6 +1205,19 @@ public class OpenAiResponsesController {
         }
         out.add(answer);
         return out;
+    }
+
+    /** The model's own function and custom tool calls among output items, as the tool calls {@link #answerOf} keeps. */
+    private static List<LlmToolCall> callsOf(List<Map<String, Object>> items) {
+        List<LlmToolCall> calls = new ArrayList<>();
+        for (Map<String, Object> it : items) {
+            if ("function_call".equals(it.get("type"))) {
+                calls.add(new LlmToolCall((String) it.get("call_id"), (String) it.get("name"), (String) it.get("arguments")));
+            } else if ("custom_tool_call".equals(it.get("type"))) {
+                calls.add(new LlmToolCall((String) it.get("call_id"), (String) it.get("name"), wrapCustomInput(it.get("input"))));
+            }
+        }
+        return calls;
     }
 
     /**
@@ -870,6 +1351,18 @@ public class OpenAiResponsesController {
         return body.get("tools") instanceof List<?> l && l.stream().anyMatch(t -> t instanceof Map<?, ?> m && "mcp".equals(m.get("type")));
     }
 
+    /** Headers of an {@code mcp} tool entry: its {@code headers} map, and {@code authorization} sent as the Authorization header. */
+    static Map<String, String> toolHeaders(Map<String, Object> tool) {
+        Map<String, String> out = new LinkedHashMap<>();
+        if (tool.get("headers") instanceof Map<?, ?> hm) {
+            hm.forEach((k, v) -> out.put(String.valueOf(k), String.valueOf(v)));
+        }
+        if (tool.get("authorization") instanceof String a && !a.isBlank()) {
+            out.put("Authorization", a.contains(" ") ? a : "Bearer " + a);
+        }
+        return out;
+    }
+
     @org.springframework.beans.factory.annotation.Autowired(required = false)
     void setRag(com.llmate.rag.LlmRagService rag) {
         this.rag = rag;
@@ -940,7 +1433,10 @@ public class OpenAiResponsesController {
         } else {
             throw new OpenAiController.OpenAiBadRequest("'input' is a required property", "input", "missing_required_parameter");
         }
-        if (messages.size() == history.size() + (c.containsKey("_instructions") ? 1 : 0)) {
+        // an input of mcp_approval_response items alone is an answer to the pending calls, not an empty input
+        boolean answersOnly = input instanceof List<?> items && items.stream()
+                .anyMatch(o -> o instanceof Map<?, ?> m && "mcp_approval_response".equals(m.get("type")));
+        if (!answersOnly && messages.size() == history.size() + (c.containsKey("_instructions") ? 1 : 0)) {
             throw new OpenAiController.OpenAiBadRequest("'input' is empty", "input", null);
         }
         c.put("messages", messages);
@@ -1072,6 +1568,9 @@ public class OpenAiResponsesController {
             }
             case "item_reference" -> {
                 // referenced items carry nothing a chat provider can use
+            }
+            case "mcp_approval_response" -> {
+                // answered by the mcp loop (see decisions): the tool message it adds replaces the item
             }
             case "compaction" -> {
                 // as LiteLLM: the compacted context reaches the chat model as a summary message (the encrypted_content
@@ -1397,6 +1896,75 @@ public class OpenAiResponsesController {
     }
 
     @SuppressWarnings("unchecked")
+    /** The events of one output item at {@code idx}: its added, in-progress, delta and done events, as a replay sends them. */
+    static void itemEvents(List<ServerSentEvent<String>> out, int[] seq, Map<String, Object> item, int idx) {
+        String type = String.valueOf(item.get("type"));
+        String id = String.valueOf(item.get("id"));
+        Map<String, Object> pending = new LinkedHashMap<>(item);
+        switch (type) {
+            case "message" -> {
+                pending.put("status", "in_progress");
+                pending.put("content", List.of());
+                out.add(ev(seq, "response.output_item.added", fields("output_index", idx, "item", pending)));
+                int ci = 0;
+                for (Map<String, Object> part : (List<Map<String, Object>>) item.get("content")) {
+                    String text = String.valueOf(part.get("text"));
+                    out.add(ev(seq, "response.content_part.added", fields("item_id", id, "output_index", idx, "content_index", ci,
+                            "part", textPart(""))));
+                    out.add(ev(seq, "response.output_text.delta", fields("item_id", id, "output_index", idx, "content_index", ci, "delta", text)));
+                    out.add(ev(seq, "response.output_text.done", fields("item_id", id, "output_index", idx, "content_index", ci, "text", text)));
+                    out.add(ev(seq, "response.content_part.done", fields("item_id", id, "output_index", idx, "content_index", ci, "part", part)));
+                    ci++;
+                }
+            }
+            case "reasoning" -> {
+                pending.put("status", "in_progress");
+                pending.put("summary", List.of());
+                String text = summaryText(item);
+                out.add(ev(seq, "response.output_item.added", fields("output_index", idx, "item", pending)));
+                out.add(ev(seq, "response.reasoning_summary_part.added", fields("item_id", id, "output_index", idx, "summary_index", 0,
+                        "part", summaryPart(""))));
+                out.add(ev(seq, "response.reasoning_summary_text.delta", fields("item_id", id, "output_index", idx, "summary_index", 0, "delta", text)));
+                out.add(ev(seq, "response.reasoning_summary_text.done", fields("item_id", id, "output_index", idx, "summary_index", 0, "text", text)));
+                out.add(ev(seq, "response.reasoning_summary_part.done", fields("item_id", id, "output_index", idx, "summary_index", 0,
+                        "part", summaryPart(text))));
+            }
+            case "function_call" -> {
+                pending.put("status", "in_progress");
+                pending.put("arguments", "");
+                out.add(ev(seq, "response.output_item.added", fields("output_index", idx, "item", pending)));
+                out.add(ev(seq, "response.function_call_arguments.delta", fields("item_id", id, "output_index", idx, "delta", item.get("arguments"))));
+                out.add(ev(seq, "response.function_call_arguments.done", fields("item_id", id, "output_index", idx, "arguments", item.get("arguments"))));
+            }
+            case "mcp_call" -> {
+                pending.put("status", "in_progress");
+                pending.put("arguments", "");
+                pending.put("output", null);
+                pending.put("error", null);
+                out.add(ev(seq, "response.output_item.added", fields("output_index", idx, "item", pending)));
+                out.add(ev(seq, "response.mcp_call_arguments.delta", fields("item_id", id, "output_index", idx, "delta", item.get("arguments"))));
+                out.add(ev(seq, "response.mcp_call_arguments.done", fields("item_id", id, "output_index", idx, "arguments", item.get("arguments"))));
+                out.add(ev(seq, item.get("error") == null ? "response.mcp_call.completed" : "response.mcp_call.failed",
+                        fields("item_id", id, "output_index", idx)));
+            }
+            case "mcp_list_tools" -> {
+                pending.put("tools", List.of());
+                out.add(ev(seq, "response.output_item.added", fields("output_index", idx, "item", pending)));
+                out.add(ev(seq, "response.mcp_list_tools.in_progress", fields("item_id", id, "output_index", idx)));
+                out.add(ev(seq, "response.mcp_list_tools.completed", fields("item_id", id, "output_index", idx)));
+            }
+            case "file_search_call" -> {
+                pending.put("status", "in_progress");
+                out.add(ev(seq, "response.output_item.added", fields("output_index", idx, "item", pending)));
+                out.add(ev(seq, "response.file_search_call.in_progress", fields("item_id", id, "output_index", idx)));
+                out.add(ev(seq, "response.file_search_call.searching", fields("item_id", id, "output_index", idx)));
+                out.add(ev(seq, "response.file_search_call.completed", fields("item_id", id, "output_index", idx)));
+            }
+            default -> out.add(ev(seq, "response.output_item.added", fields("output_index", idx, "item", pending)));
+        }
+        out.add(ev(seq, "response.output_item.done", fields("output_index", idx, "item", item)));
+    }
+
     static List<ServerSentEvent<String>> replayEvents(Map<String, Object> resp) {
         int[] seq = {0};
         List<ServerSentEvent<String>> out = new ArrayList<>();
@@ -1409,71 +1977,7 @@ public class OpenAiResponsesController {
         List<Map<String, Object>> output = (List<Map<String, Object>>) resp.get("output");
         int idx = 0;
         for (Map<String, Object> item : output) {
-            String type = String.valueOf(item.get("type"));
-            String id = String.valueOf(item.get("id"));
-            Map<String, Object> pending = new LinkedHashMap<>(item);
-            switch (type) {
-                case "message" -> {
-                    pending.put("status", "in_progress");
-                    pending.put("content", List.of());
-                    out.add(ev(seq, "response.output_item.added", fields("output_index", idx, "item", pending)));
-                    int ci = 0;
-                    for (Map<String, Object> part : (List<Map<String, Object>>) item.get("content")) {
-                        String text = String.valueOf(part.get("text"));
-                        out.add(ev(seq, "response.content_part.added", fields("item_id", id, "output_index", idx, "content_index", ci,
-                                "part", textPart(""))));
-                        out.add(ev(seq, "response.output_text.delta", fields("item_id", id, "output_index", idx, "content_index", ci, "delta", text)));
-                        out.add(ev(seq, "response.output_text.done", fields("item_id", id, "output_index", idx, "content_index", ci, "text", text)));
-                        out.add(ev(seq, "response.content_part.done", fields("item_id", id, "output_index", idx, "content_index", ci, "part", part)));
-                        ci++;
-                    }
-                }
-                case "reasoning" -> {
-                    pending.put("status", "in_progress");
-                    pending.put("summary", List.of());
-                    String text = summaryText(item);
-                    out.add(ev(seq, "response.output_item.added", fields("output_index", idx, "item", pending)));
-                    out.add(ev(seq, "response.reasoning_summary_part.added", fields("item_id", id, "output_index", idx, "summary_index", 0,
-                            "part", summaryPart(""))));
-                    out.add(ev(seq, "response.reasoning_summary_text.delta", fields("item_id", id, "output_index", idx, "summary_index", 0, "delta", text)));
-                    out.add(ev(seq, "response.reasoning_summary_text.done", fields("item_id", id, "output_index", idx, "summary_index", 0, "text", text)));
-                    out.add(ev(seq, "response.reasoning_summary_part.done", fields("item_id", id, "output_index", idx, "summary_index", 0,
-                            "part", summaryPart(text))));
-                }
-                case "function_call" -> {
-                    pending.put("status", "in_progress");
-                    pending.put("arguments", "");
-                    out.add(ev(seq, "response.output_item.added", fields("output_index", idx, "item", pending)));
-                    out.add(ev(seq, "response.function_call_arguments.delta", fields("item_id", id, "output_index", idx, "delta", item.get("arguments"))));
-                    out.add(ev(seq, "response.function_call_arguments.done", fields("item_id", id, "output_index", idx, "arguments", item.get("arguments"))));
-                }
-                case "mcp_call" -> {
-                    pending.put("status", "in_progress");
-                    pending.put("arguments", "");
-                    pending.put("output", null);
-                    pending.put("error", null);
-                    out.add(ev(seq, "response.output_item.added", fields("output_index", idx, "item", pending)));
-                    out.add(ev(seq, "response.mcp_call_arguments.delta", fields("item_id", id, "output_index", idx, "delta", item.get("arguments"))));
-                    out.add(ev(seq, "response.mcp_call_arguments.done", fields("item_id", id, "output_index", idx, "arguments", item.get("arguments"))));
-                    out.add(ev(seq, item.get("error") == null ? "response.mcp_call.completed" : "response.mcp_call.failed",
-                            fields("item_id", id, "output_index", idx)));
-                }
-                case "mcp_list_tools" -> {
-                    pending.put("tools", List.of());
-                    out.add(ev(seq, "response.output_item.added", fields("output_index", idx, "item", pending)));
-                    out.add(ev(seq, "response.mcp_list_tools.in_progress", fields("item_id", id, "output_index", idx)));
-                    out.add(ev(seq, "response.mcp_list_tools.completed", fields("item_id", id, "output_index", idx)));
-                }
-                case "file_search_call" -> {
-                    pending.put("status", "in_progress");
-                    out.add(ev(seq, "response.output_item.added", fields("output_index", idx, "item", pending)));
-                    out.add(ev(seq, "response.file_search_call.in_progress", fields("item_id", id, "output_index", idx)));
-                    out.add(ev(seq, "response.file_search_call.searching", fields("item_id", id, "output_index", idx)));
-                    out.add(ev(seq, "response.file_search_call.completed", fields("item_id", id, "output_index", idx)));
-                }
-                default -> out.add(ev(seq, "response.output_item.added", fields("output_index", idx, "item", pending)));
-            }
-            out.add(ev(seq, "response.output_item.done", fields("output_index", idx, "item", item)));
+            itemEvents(out, seq, item, idx);
             idx++;
         }
         out.add(ev(seq, "response.completed", Map.of("response", resp)));
@@ -1486,9 +1990,18 @@ public class OpenAiResponsesController {
      */
     static Flux<ServerSentEvent<String>> sse(Flux<LlmStreamChunk> chunks, Map<String, Object> req, String requestedModel,
             String respId, Saver saver) {
+        return sse(chunks, req, requestedModel, respId, saver, new int[] {0}, 0, List.of(), true);
+    }
+
+    /**
+     * As {@link #sse(Flux, Map, String, String, Saver)} for one model round of a longer answer: the sequence counter is shared
+     * with the caller, output indices start at {@code firstIndex} after the {@code prior} output items, and the opening events
+     * are sent only when {@code withHead}. The completed output is {@code prior} followed by this round's items.
+     */
+    static Flux<ServerSentEvent<String>> sse(Flux<LlmStreamChunk> chunks, Map<String, Object> req, String requestedModel,
+            String respId, Saver saver, int[] seq, int firstIndex, List<Map<String, Object>> prior, boolean withHead) {
         long created = System.currentTimeMillis() / 1000;
         String msgId = newId("msg_");
-        int[] seq = {0};
         String[] model = {requestedModel};
         StringBuilder text = new StringBuilder();
         StringBuilder reasoning = new StringBuilder();
@@ -1498,7 +2011,7 @@ public class OpenAiResponsesController {
         List<LlmToolCall> calls = new ArrayList<>();
         boolean[] started = {false};
         int[] msgIdx = {-1};
-        int[] nextIdx = {0};
+        int[] nextIdx = {firstIndex};
         List<Map<String, Object>> annots = new ArrayList<>();
         // completed items by output_index (reasoning and message may be interleaved, so the order is kept explicitly)
         java.util.TreeMap<Integer, Map<String, Object>> done = new java.util.TreeMap<>();
@@ -1616,16 +2129,17 @@ public class OpenAiResponsesController {
                     idx++;
                 }
                 if (done.isEmpty()) {
-                    done.put(0, messageItem(msgId, "", "completed"));
+                    done.put(firstIndex, messageItem(msgId, "", "completed"));
                 }
-                List<Map<String, Object>> output = new ArrayList<>(done.values());
+                List<Map<String, Object>> output = new ArrayList<>(prior);
+                output.addAll(done.values());
                 Map<String, Object> fin = response(req, respId, model[0], created, "completed", null, output, c.getUsage());
                 saver.save(fin, answerOf(output));
                 out.add(ev(seq, "response.completed", Map.of("response", fin)));
             }
             return Flux.fromIterable(out);
         });
-        return head.concatWith(body).onErrorResume(e -> {
+        return (withHead ? head : Flux.<ServerSentEvent<String>>empty()).concatWith(body).onErrorResume(e -> {
             LlmErrorCode code = e instanceof LlmException le ? le.getErrorCode() : LlmErrorCode.LLM_INTERNAL_ERROR;
             return Flux.just(ev(seq, "error", fields("code", OpenAiErrors.codeOf(code), "message", String.valueOf(e.getMessage()), "param", null)));
         });

@@ -54,6 +54,7 @@ final class ResponsesForwarder {
     /** Shell tools the client executes (local_shell, shell with a local environment): the bridge turns them into function calls. */
     private static boolean clientShell(Map<?, ?> tool) {
         return "local_shell".equals(tool.get("type")) || "apply_patch".equals(tool.get("type"))
+                || "computer".equals(tool.get("type")) || "computer_use_preview".equals(tool.get("type"))
                 || "shell".equals(tool.get("type")) && tool.get("environment") instanceof Map<?, ?> e && "local".equals(e.get("type"));
     }
 

@@ -1372,7 +1372,8 @@ public class OpenAiResponsesController {
     /** Stored item types {@link #addItem} turns into chat messages. */
     private static final Set<String> REPLAYED_TYPES = Set.of("message", "function_call", "custom_tool_call",
             "function_call_output", "custom_tool_call_output", "compaction", "shell_call", "shell_call_output",
-            "local_shell_call", "local_shell_call_output", "apply_patch_call", "apply_patch_call_output");
+            "local_shell_call", "local_shell_call_output", "apply_patch_call", "apply_patch_call_output",
+            "computer_call", "computer_call_output");
 
     /** Appends the request's input items and the answer's output items to a conversation (forwarded calls). */
     private void appendItems(String convId, List<Map<String, Object>> inputs, List<Map<String, Object>> output) {
@@ -1540,6 +1541,8 @@ public class OpenAiResponsesController {
                         case "local_shell_call_output" -> "lsho_";
                         case "apply_patch_call" -> "apc_";
                         case "apply_patch_call_output" -> "apco_";
+                        case "computer_call" -> "cu_";
+                        case "computer_call_output" -> "cuo_";
                         default -> "fco_";
                     }));
                 }
@@ -1802,11 +1805,20 @@ public class OpenAiResponsesController {
                     messages.add(m);
                 }
             }
-            case "shell_call", "local_shell_call", "apply_patch_call" -> addItem(messages, shellAsFunctionCall(item));
+            case "shell_call", "local_shell_call", "apply_patch_call", "computer_call" -> addItem(messages, shellAsFunctionCall(item));
             case "shell_call_output", "local_shell_call_output", "apply_patch_call_output" -> {
                 Map<String, Object> m = msg("tool", shellOutputText(item));
                 m.put("tool_call_id", item.get("call_id") != null ? item.get("call_id") : item.get("id"));
                 messages.add(m);
+            }
+            case "computer_call_output" -> {
+                // a tool message cannot carry an image: the screenshot follows as a user message
+                Map<String, Object> m = msg("tool", "Action performed. The screenshot follows.");
+                m.put("tool_call_id", item.get("call_id"));
+                messages.add(m);
+                if (item.get("output") instanceof Map<?, ?> o && o.get("image_url") instanceof String url) {
+                    messages.add(msg("user", List.of(Map.of("type", "image_url", "image_url", Map.of("url", url)))));
+                }
             }
             case "function_call_output", "custom_tool_call_output" -> {
                 Map<String, Object> m = msg("tool", item.get("output") == null ? "" : item.get("output").toString());
@@ -2085,7 +2097,7 @@ public class OpenAiResponsesController {
 
     // ── client-executed shell tools (shell with a local environment, local_shell) as function calls ──
 
-    private static final Set<String> SHELL_TOOL_TYPES = Set.of("shell", "local_shell", "apply_patch");
+    private static final Set<String> SHELL_TOOL_TYPES = Set.of("shell", "local_shell", "apply_patch", "computer", "computer_use_preview");
 
     private static final String BUILTIN_MARK = "builtin:";
 
@@ -2095,7 +2107,11 @@ public class OpenAiResponsesController {
 
     private static boolean isShellCall(Map<String, Object> item) {
         return "shell_call".equals(item.get("type")) || "local_shell_call".equals(item.get("type"))
-                || "apply_patch_call".equals(item.get("type"));
+                || "apply_patch_call".equals(item.get("type")) || "computer_call".equals(item.get("type"));
+    }
+
+    private static boolean isComputerTool(String name) {
+        return "computer".equals(name) || "computer_use_preview".equals(name);
     }
 
     /** The function a chat model sees for a shell tool; its name is the tool type. */
@@ -2103,7 +2119,25 @@ public class OpenAiResponsesController {
         Map<String, Object> props = new LinkedHashMap<>();
         Map<String, Object> params = new LinkedHashMap<>();
         String description;
-        if ("apply_patch".equals(type)) {
+        if (isComputerTool(type)) {
+            Map<String, Object> act = new LinkedHashMap<>();
+            act.put("type", "object");
+            act.put("properties", Map.of(
+                    "type", Map.of("type", "string", "enum", List.of("click", "double_click", "drag", "keypress", "move",
+                            "screenshot", "scroll", "type", "wait")),
+                    "x", Map.of("type", "integer"), "y", Map.of("type", "integer"),
+                    "button", Map.of("type", "string", "enum", List.of("left", "right", "wheel", "back", "forward")),
+                    "text", Map.of("type", "string", "description", "Text to type"),
+                    "keys", Map.of("type", "array", "items", Map.of("type", "string")),
+                    "scroll_x", Map.of("type", "integer"), "scroll_y", Map.of("type", "integer"),
+                    "path", Map.of("type", "array", "items", Map.of("type", "object",
+                            "properties", Map.of("x", Map.of("type", "integer"), "y", Map.of("type", "integer"))))));
+            act.put("required", List.of("type"));
+            props.put("action", act);
+            params.put("required", List.of("action"));
+            description = "Control the user's computer: one action (click, type, scroll, ...) per call. The client performs it and"
+                    + " answers with a screenshot.";
+        } else if ("apply_patch".equals(type)) {
             Map<String, Object> op = new LinkedHashMap<>();
             op.put("type", "object");
             op.put("properties", Map.of(
@@ -2150,6 +2184,16 @@ public class OpenAiResponsesController {
                 // malformed arguments: an empty action
             }
         }
+        if (isComputerTool(t.name())) {
+            Map<String, Object> cu = new LinkedHashMap<>();
+            cu.put("id", newId("cu_"));
+            cu.put("type", "computer_call");
+            cu.put("call_id", t.id());
+            cu.put("action", args.getOrDefault("action", Map.of()));
+            cu.put("pending_safety_checks", List.of());
+            cu.put("status", status);
+            return cu;
+        }
         if ("apply_patch".equals(t.name())) {
             Map<String, Object> ap = new LinkedHashMap<>();
             ap.put("id", newId("apc_"));
@@ -2195,8 +2239,11 @@ public class OpenAiResponsesController {
     private static Map<String, Object> shellAsFunctionCall(Map<String, Object> item) {
         boolean local = "local_shell_call".equals(item.get("type"));
         boolean patch = "apply_patch_call".equals(item.get("type"));
+        boolean computer = "computer_call".equals(item.get("type"));
         Map<String, Object> args = new LinkedHashMap<>();
-        if (patch) {
+        if (computer) {
+            args.put("action", item.get("action") == null ? Map.of() : item.get("action"));
+        } else if (patch) {
             args.put("operation", item.get("operation") == null ? Map.of() : item.get("operation"));
         } else if (item.get("action") instanceof Map<?, ?> a) {
             a.forEach((k, v) -> {
@@ -2208,7 +2255,7 @@ public class OpenAiResponsesController {
         Map<String, Object> m = new LinkedHashMap<>();
         m.put("type", "function_call");
         m.put("call_id", item.get("call_id") != null ? item.get("call_id") : item.get("id"));
-        m.put("name", patch ? "apply_patch" : local ? "local_shell" : "shell");
+        m.put("name", computer ? "computer" : patch ? "apply_patch" : local ? "local_shell" : "shell");
         try {
             m.put("arguments", MAPPER.writeValueAsString(args));
         } catch (Exception e) {

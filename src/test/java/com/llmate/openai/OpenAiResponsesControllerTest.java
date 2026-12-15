@@ -480,6 +480,30 @@ class OpenAiResponsesControllerTest {
     }
 
     @Test
+    void computerToolIsBridgedAsFunctionWithScreenshotFollowUp() throws Exception {
+        Map<String, Object> body = Map.of("model", "m", "input", List.of(
+                Map.of("role", "user", "content", "open the menu"),
+                Map.of("type", "computer_call", "call_id", "u0", "action", Map.of("type", "click", "x", 1, "y", 2, "button", "left")),
+                Map.of("type", "computer_call_output", "call_id", "u0",
+                        "output", Map.of("type", "computer_screenshot", "image_url", "data:image/png;base64,AAAA"))),
+                "tools", List.of(Map.of("type", "computer_use_preview", "environment", "browser", "display_width", 1024, "display_height", 768)));
+        Map<String, Object> chat = OpenAiResponsesController.toChatBody(body, List.of());
+        Map<?, ?> fn = (Map<?, ?>) ((Map<?, ?>) ((List<?>) chat.get("tools")).get(0)).get("function");
+        assertThat(fn.get("name")).isEqualTo("computer_use_preview");
+        List<?> msgs = (List<?>) chat.get("messages");
+        Map<?, ?> replayed = (Map<?, ?>) ((List<?>) ((Map<?, ?>) msgs.get(1)).get("tool_calls")).get(0);
+        assertThat(((Map<?, ?>) replayed.get("function")).get("arguments").toString()).contains("\"click\"");
+        assertThat(((Map<?, ?>) msgs.get(2)).get("role")).isEqualTo("tool");
+        assertThat(((Map<?, ?>) msgs.get(3)).get("role")).isEqualTo("user");
+        assertThat(((Map<?, ?>) msgs.get(3)).get("content").toString()).contains("data:image/png;base64,AAAA");
+
+        var f = RouterTestSupportAccess.scriptedToolThenText("a", "computer", "{\"action\":{\"type\":\"screenshot\"}}", "unused");
+        String out = call(mvc(f), "{\"model\":\"a/m\",\"input\":\"x\",\"tools\":[{\"type\":\"computer\"}]}");
+        assertThat(out).contains("\"type\":\"computer_call\"").contains("\"action\":{\"type\":\"screenshot\"}")
+                .contains("\"pending_safety_checks\":[]").contains("\"id\":\"cu_");
+    }
+
+    @Test
     void signedReasoningAnswerIsReplayedAsThinkingBlockOnPreviousResponseId() throws Exception {
         // LLMate_work-g0c.2: the stored turn of a signed reasoning answer keeps its thinking block for the next turn
         var thinking = List.<Map<String, Object>>of(Map.of("type", "thinking", "thinking", "Add six and seven.",

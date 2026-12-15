@@ -234,7 +234,7 @@ class ResponsesHostedToolsForwardTest {
         Wire w = new Wire(Set.of(LlmCapability.CHAT));
         MockMvc m = mvc(w);
         var started = m.perform(post("/v1/responses").contentType(MediaType.APPLICATION_JSON).content("""
-                {"model":"g","input":"x","tools":[{"type":"computer_use_preview"}]}""")).andReturn();
+                {"model":"g","input":"x","tools":[{"type":"code_interpreter"}]}""")).andReturn();
         m.perform(asyncDispatch(started)).andExpect(status().isBadRequest())
                 .andExpect(jsonPath("$.error.param").value("tools"));
         assertThat(w.calls).isEmpty();

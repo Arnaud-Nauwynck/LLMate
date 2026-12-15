@@ -122,6 +122,11 @@ class LlmGatewayCallLoopTest {
         LlmChatRequest req = LlmChatRequest.builder().provider("openai").model("gpt-4o").userMessage("hi").build();
         org.assertj.core.api.Assertions.assertThatThrownBy(
                 () -> r.gateway.chatStream(req).collectList().block(Duration.ofSeconds(5)));
+        // doFinally (which records the sample) runs after the error reaches the subscriber: wait for it
+        long deadline = System.nanoTime() + Duration.ofSeconds(5).toNanos();
+        while (r.router.deployments().stats().latency("openai/gpt-4o") < 0 && System.nanoTime() < deadline) {
+            Thread.onSpinWait();
+        }
         assertThat(r.router.deployments().stats().latency("openai/gpt-4o")).isEqualTo(30000.0);
     }
 

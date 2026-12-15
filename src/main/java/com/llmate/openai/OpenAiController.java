@@ -540,7 +540,7 @@ public class OpenAiController {
     /** Chat fields with no internal counterpart: forwarded as provider options (adapters that know them use them). */
     private static final List<String> PASSTHROUGH = List.of("frequency_penalty", "presence_penalty", "logit_bias",
             "logprobs", "top_logprobs", "parallel_tool_calls", "service_tier", "verbosity", "prompt_cache_key",
-            "prompt_cache_retention", "safety_identifier", "metadata", "store", "web_search_options", "prediction",
+            "prompt_cache_retention", "prompt_cache_options", "safety_identifier", "metadata", "store", "web_search_options", "prediction",
             "modalities", "audio");
 
     /** Deprecated {@code functions} / {@code function_call} rewritten as {@code tools} / {@code tool_choice}. */

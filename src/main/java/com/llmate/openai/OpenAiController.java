@@ -1244,7 +1244,22 @@ public class OpenAiController {
         m.put("object", "model");
         m.put("created", MODEL_CREATED);
         m.put("owned_by", ownedBy(id));
+        String shutdown = shutdownDate(id);
+        if (shutdown != null) {
+            m.put("shutdown_date", shutdown); // only for a model the catalogue marks as deprecated
+        }
         return m;
+    }
+
+    /** The shutdown date of the group's first deployment's model in the catalogue; null when unknown (or an alias). */
+    private String shutdownDate(String id) {
+        var reg = gateway.router().deployments();
+        List<com.llmate.routing.Deployment> ds = reg.groups().contains(id) ? reg.deployments(id) : List.of();
+        if (ds.isEmpty()) {
+            return null;
+        }
+        var d = ds.get(0);
+        return reg.catalog().find(d.providerType(), d.model()).map(com.llmate.routing.ModelCatalog.Info::shutdownDate).orElse(null);
     }
 
     /**

@@ -4,7 +4,7 @@
 Usage: gen-model-catalog.py <litellm json> <output json>
 Keeps chat / embedding models of the providers LLMate has adapters for, keyed "<llmate provider>/<model>".
 Tier (prompt tokens above tierTokens): inCostAbove, outCostAbove, cacheReadCostAbove, cacheWriteCostAbove.
-Fields: in (max input tokens), inCost / outCost / cacheReadCost / cacheWriteCost (USD per million tokens), mode, vision, tools, json, audioInput, videoInput, reasoning (the last three only when stated), imageCost (per image), charCost (per million characters), secondCost (per second), audioInCost / audioOutCost (audio-transcription and audio chat models: audio input / output token, per million); image / speech / transcription models keep their LiteLLM mode.
+Fields: in (max input tokens), inCost / outCost / cacheReadCost / cacheWriteCost (USD per million tokens), mode, vision, tools, json, audioInput, videoInput, reasoning (the last three only when stated), shutdownDate (YYYY-MM-DD, when LiteLLM states a deprecation_date), imageCost (per image), charCost (per million characters), secondCost (per second), audioInCost / audioOutCost (audio-transcription and audio chat models: audio input / output token, per million); image / speech / transcription models keep their LiteLLM mode.
 """
 import json, sys
 
@@ -61,6 +61,9 @@ for key, v in src.items():
         e["audioInCost"] = round(v["input_cost_per_audio_token"] * 1e6, 6)
     if v["mode"] == "chat" and isinstance(v.get("output_cost_per_audio_token"), (int, float)):
         e["audioOutCost"] = round(v["output_cost_per_audio_token"] * 1e6, 6)
+    # the day the model is shut down (LiteLLM deprecation_date, YYYY-MM-DD): /v1/models/{id} reports it as shutdown_date
+    if isinstance(v.get("deprecation_date"), str):
+        e["shutdownDate"] = v["deprecation_date"]
     if v.get("supports_vision"):
         e["vision"] = True
     if v.get("supports_function_calling"):

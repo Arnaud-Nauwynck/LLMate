@@ -34,7 +34,21 @@ public final class ModelCatalog {
                        Double cacheReadCostAbove, Double cacheWriteCostAbove,
                        Double imageCost, Double charCost, java.util.Map<String, Double> imageCostBySize,
                        Boolean reasoning, Double secondCost, Boolean audioInput, Boolean assistantPrefill,
-                       Double audioInCost, Boolean videoInput, Double audioOutCost) {
+                       Double audioInCost, Boolean videoInput, Double audioOutCost, String shutdownDate) {
+
+        /** Without the shutdown date (none known: the model is not deprecated). */
+        public Info(Integer maxInputTokens, Double inCost, Double outCost, String mode,
+                    boolean vision, boolean tools, boolean json, Double cacheReadCost, Double cacheWriteCost,
+                    Integer tierTokens, Double inCostAbove, Double outCostAbove,
+                    Double cacheReadCostAbove, Double cacheWriteCostAbove,
+                    Double imageCost, Double charCost, java.util.Map<String, Double> imageCostBySize,
+                    Boolean reasoning, Double secondCost, Boolean audioInput, Boolean assistantPrefill,
+                    Double audioInCost, Boolean videoInput, Double audioOutCost) {
+            this(maxInputTokens, inCost, outCost, mode, vision, tools, json, cacheReadCost, cacheWriteCost, tierTokens,
+                    inCostAbove, outCostAbove, cacheReadCostAbove, cacheWriteCostAbove, imageCost, charCost,
+                    imageCostBySize, reasoning, secondCost, audioInput, assistantPrefill, audioInCost, videoInput,
+                    audioOutCost, null);
+        }
 
         /** Without the audio output token price (LiteLLM {@code output_cost_per_audio_token}). */
         public Info(Integer maxInputTokens, Double inCost, Double outCost, String mode,
@@ -261,9 +275,17 @@ public final class ModelCatalog {
                     price(n, "audioInCost", "input_cost_per_audio_token"),
                     n.hasNonNull("videoInput") ? Boolean.valueOf(n.get("videoInput").asBoolean())
                             : n.hasNonNull("supports_video_input") ? Boolean.valueOf(n.get("supports_video_input").asBoolean()) : null,
-                    price(n, "audioOutCost", "output_cost_per_audio_token")));
+                    price(n, "audioOutCost", "output_cost_per_audio_token"), shutdownDate(n)));
         }
         return out;
+    }
+
+    /** The model's shutdown date ({@code YYYY-MM-DD}): compact {@code shutdownDate}, else LiteLLM's {@code deprecation_date}; null when unknown. */
+    private static String shutdownDate(JsonNode n) {
+        if (n.hasNonNull("shutdownDate")) {
+            return n.get("shutdownDate").asText();
+        }
+        return n.hasNonNull("deprecation_date") ? n.get("deprecation_date").asText() : null;
     }
 
     private static java.util.Map<String, Double> sizePrices(JsonNode n) {

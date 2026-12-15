@@ -129,9 +129,34 @@ public class OpenAiConversationsController {
         return OpenAiListPagination.envelope(page, more);
     }
 
+    /** OpenAI limits: at most 16 metadata pairs, keys up to 64 characters, string values up to 512. */
+    static final int MAX_METADATA_PAIRS = 16;
+    static final int MAX_METADATA_KEY_LENGTH = 64;
+    static final int MAX_METADATA_VALUE_LENGTH = 512;
+    /** OpenAI limit on items in one create or add-items request. */
+    static final int MAX_ITEMS_PER_REQUEST = 20;
+
     @SuppressWarnings("unchecked")
     private static Map<String, Object> metadata(Object o) {
-        return o instanceof Map<?, ?> m ? new LinkedHashMap<>((Map<String, Object>) m) : Map.of();
+        if (!(o instanceof Map<?, ?> m)) {
+            return Map.of();
+        }
+        if (m.size() > MAX_METADATA_PAIRS) {
+            throw new OpenAiController.OpenAiBadRequest("Too many metadata pairs: at most " + MAX_METADATA_PAIRS
+                    + " are allowed, got " + m.size() + ".", "metadata", "invalid_value");
+        }
+        for (Map.Entry<?, ?> e : m.entrySet()) {
+            String key = String.valueOf(e.getKey());
+            if (key.length() > MAX_METADATA_KEY_LENGTH) {
+                throw new OpenAiController.OpenAiBadRequest("Metadata keys must be at most " + MAX_METADATA_KEY_LENGTH
+                        + " characters.", "metadata", "invalid_value");
+            }
+            if (e.getValue() instanceof String s && s.length() > MAX_METADATA_VALUE_LENGTH) {
+                throw new OpenAiController.OpenAiBadRequest("Metadata values must be at most " + MAX_METADATA_VALUE_LENGTH
+                        + " characters (key '" + key + "').", "metadata", "invalid_value");
+            }
+        }
+        return new LinkedHashMap<>((Map<String, Object>) m);
     }
 
     /** Id prefix of OpenAI's Responses items; {@code item_} for types without a known one. */
@@ -156,6 +181,10 @@ public class OpenAiConversationsController {
         List<Map<String, Object>> out = new ArrayList<>();
         if (!(items instanceof List<?> l)) {
             return out;
+        }
+        if (l.size() > MAX_ITEMS_PER_REQUEST) {
+            throw new OpenAiController.OpenAiBadRequest("Too many items: at most " + MAX_ITEMS_PER_REQUEST
+                    + " can be added per request, got " + l.size() + ".", "items", "invalid_value");
         }
         for (Object o : l) {
             if (!(o instanceof Map<?, ?> raw)) {

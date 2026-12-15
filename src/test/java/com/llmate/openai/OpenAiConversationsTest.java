@@ -140,4 +140,56 @@ class OpenAiConversationsTest {
                 .content("{\"items\":[{\"type\":\"message\",\"role\":\"user\",\"content\":\"x\"}]}"))
                 .andExpect(status().isBadRequest());
     }
+
+    @Test
+    void metadataAndItemCountLimitsAreEnforcedWithInvalidRequestError() throws Exception {
+        var conversations = new ConversationStore();
+        MockMvc m = MockMvcBuilders.standaloneSetup(new OpenAiConversationsController(conversations))
+                .setControllerAdvice(new OpenAiExceptionHandler()).build();
+
+        // 16 pairs and a 64-char key with a 512-char value are at the limit: accepted
+        String okKey = "k".repeat(64);
+        String okValue = "v".repeat(512);
+        m.perform(post("/v1/conversations").contentType(J).content(
+                "{\"metadata\":{\"" + okKey + "\":\"" + okValue + "\"}}"))
+                .andExpect(status().isOk());
+        StringBuilder sixteen = new StringBuilder("{");
+        for (int i = 0; i < 16; i++) {
+            sixteen.append(i > 0 ? "," : "").append("\"k").append(i).append("\":\"v\"");
+        }
+        String created = m.perform(post("/v1/conversations").contentType(J).content("{\"metadata\":" + sixteen.append("}").toString() + "}"))
+                .andExpect(status().isOk()).andReturn().getResponse().getContentAsString();
+        String id = JsonPath.read(created, "$.id");
+
+        // 17 pairs refused
+        m.perform(post("/v1/conversations").contentType(J).content(
+                "{\"metadata\":" + sixteen.substring(0, sixteen.length() - 1) + ",\"extra\":\"v\"}}"))
+                .andExpect(status().isBadRequest()).andExpect(jsonPath("$.error.type").value("invalid_request_error"))
+                .andExpect(jsonPath("$.error.param").value("metadata"));
+        // key of 65 chars refused
+        m.perform(post("/v1/conversations").contentType(J).content(
+                "{\"metadata\":{\"" + "k".repeat(65) + "\":\"v\"}}"))
+                .andExpect(status().isBadRequest()).andExpect(jsonPath("$.error.param").value("metadata"));
+        // value of 513 chars refused, on update too
+        m.perform(post("/v1/conversations").contentType(J).content(
+                "{\"metadata\":{\"a\":\"" + "v".repeat(513) + "\"}}"))
+                .andExpect(status().isBadRequest()).andExpect(jsonPath("$.error.param").value("metadata"));
+        m.perform(post("/v1/conversations/" + id).contentType(J).content(
+                "{\"metadata\":{\"a\":\"" + "v".repeat(513) + "\"}}"))
+                .andExpect(status().isBadRequest()).andExpect(jsonPath("$.error.type").value("invalid_request_error"));
+
+        // 20 items accepted on create, 21 refused on create and on add-items
+        StringBuilder twenty = new StringBuilder("{\"items\":[");
+        for (int i = 0; i < 20; i++) {
+            twenty.append(i > 0 ? "," : "").append("{\"type\":\"message\",\"role\":\"user\",\"content\":\"x\"}");
+        }
+        m.perform(post("/v1/conversations").contentType(J).content(twenty.append("]}").toString()))
+                .andExpect(status().isOk());
+        String twentyOne = "{\"items\":[" + "{\"type\":\"message\",\"role\":\"user\",\"content\":\"x\"}," .repeat(20)
+                + "{\"type\":\"message\",\"role\":\"user\",\"content\":\"x\"}]}";
+        m.perform(post("/v1/conversations").contentType(J).content(twentyOne))
+                .andExpect(status().isBadRequest()).andExpect(jsonPath("$.error.param").value("items"));
+        m.perform(post("/v1/conversations/" + id + "/items").contentType(J).content(twentyOne))
+                .andExpect(status().isBadRequest()).andExpect(jsonPath("$.error.type").value("invalid_request_error"));
+    }
 }

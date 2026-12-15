@@ -616,10 +616,30 @@ class OpenAiResponsesControllerTest {
         // cancel on a finished background response returns it unchanged
         m.perform(post("/v1/responses/" + id + "/cancel")).andExpect(status().isOk())
                 .andExpect(jsonPath("$.status").value("completed"));
-        // background + store=false and background + stream are refused
+        // background + store=false is refused
         m.perform(post("/v1/responses").contentType(MediaType.APPLICATION_JSON)
                 .content("{\"model\":\"a/m\",\"input\":\"hi\",\"background\":true,\"store\":false}"))
                 .andExpect(status().isBadRequest());
+    }
+
+    @Test
+    void backgroundWithStreamSendsQueuedThenTheStoredEvents() throws Exception {
+        var f = RouterTestSupportAccess.scripted("a", "bg answer");
+        var store = new ResponseStore(new com.llmate.store.InMemorySharedStore());
+        MockMvc m = MockMvcBuilders.standaloneSetup(new OpenAiResponsesController(f.gateway(), store, new ConversationStore()))
+                .setControllerAdvice(new OpenAiExceptionHandler()).build();
+        var started = m.perform(post("/v1/responses").contentType(MediaType.APPLICATION_JSON)
+                .content("{\"model\":\"a/m\",\"input\":\"hi\",\"background\":true,\"stream\":true}"))
+                .andExpect(request().asyncStarted()).andReturn();
+        var first = m.perform(asyncDispatch(started)).andExpect(status().isOk()).andReturn();
+        // the Mono's entity carries the event stream, a second async phase
+        String body = first.getRequest().isAsyncStarted()
+                ? m.perform(asyncDispatch(first)).andReturn().getResponse().getContentAsString()
+                : first.getResponse().getContentAsString();
+        assertThat(body).startsWith("event:response.queued");
+        assertThat(body).contains("event:response.created").contains("event:response.output_text.delta")
+                .contains("event:response.completed").contains("bg answer");
+        assertThat(body.indexOf("response.queued")).isLessThan(body.indexOf("response.created"));
     }
 
     @Test

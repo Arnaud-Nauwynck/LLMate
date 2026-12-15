@@ -31,8 +31,9 @@ class ResponsesReasoningItemTest {
 
         assertThat(out).hasSize(2);
         assertThat(out.get(0)).containsEntry("type", "reasoning").containsEntry("status", "completed");
-        assertThat(out.get(0).get("summary")).isEqualTo(List.of(Map.of("type", "summary_text",
+        assertThat(out.get(0).get("content")).isEqualTo(List.of(Map.of("type", "reasoning_text",
                 "text", "Adding six and seven gives 42.")));
+        assertThat(out.get(0).get("summary")).isEqualTo(List.of());
         assertThat(out.get(1)).containsEntry("type", "message");
     }
 
@@ -82,7 +83,7 @@ class ResponsesReasoningItemTest {
     }
 
     @Test
-    void streamEmitsReasoningSummaryEventsBeforeMessageEvents() throws Exception {
+    void streamEmitsReasoningTextEventsBeforeMessageEvents() throws Exception {
         Flux<LlmStreamChunk> chunks = Flux.just(
                 LlmStreamChunk.builder().id("x").model("m").reasoningDelta("Think ").build(),
                 LlmStreamChunk.builder().id("x").model("m").reasoningDelta("hard.").build(),
@@ -93,24 +94,36 @@ class ResponsesReasoningItemTest {
 
         assertThat(events.stream().map(e -> (String) e.get("type"))).containsExactly(
                 "response.created", "response.in_progress",
-                "response.output_item.added", "response.reasoning_summary_part.added",
-                "response.reasoning_summary_text.delta", "response.reasoning_summary_text.delta",
-                "response.reasoning_summary_text.done", "response.reasoning_summary_part.done", "response.output_item.done",
+                "response.output_item.added",
+                "response.reasoning_text.delta", "response.reasoning_text.delta",
+                "response.reasoning_text.done", "response.output_item.done",
                 "response.output_item.added", "response.content_part.added", "response.output_text.delta",
                 "response.output_text.done", "response.content_part.done", "response.output_item.done",
                 "response.completed");
 
-        Map<String, Object> reasoningDone = events.get(8);
+        Map<String, Object> reasoningDone = events.get(6);
         assertThat(reasoningDone.get("output_index")).isEqualTo(0);
         assertThat(((Map<?, ?>) reasoningDone.get("item")).get("type")).isEqualTo("reasoning");
-        assertThat(events.get(9).get("output_index")).isEqualTo(1);
+        assertThat(events.get(7).get("output_index")).isEqualTo(1);
 
         @SuppressWarnings("unchecked")
-        Map<String, Object> completed = (Map<String, Object>) events.get(15).get("response");
+        Map<String, Object> completed = (Map<String, Object>) events.get(13).get("response");
         assertThat(((List<?>) completed.get("output")).size()).isEqualTo(2);
         @SuppressWarnings("unchecked")
         Map<String, Object> usage = (Map<String, Object>) completed.get("usage");
         assertThat(((Map<?, ?>) usage.get("output_tokens_details")).get("reasoning_tokens")).isEqualTo(2);
+    }
+
+    @Test
+    void replayOfRawReasoningItemEmitsReasoningTextEvents() {
+        Map<String, Object> resp = new HashMap<>();
+        resp.put("id", "resp_1");
+        resp.put("output", List.of(OpenAiResponsesController.reasoningTextItem("rs_1", "Think.", "completed")));
+        List<String> types = OpenAiResponsesController.replay(resp).map(sse -> sse.data()).map(this::parse)
+                .map(e -> (String) e.get("type")).collectList().block();
+
+        assertThat(types).contains("response.reasoning_text.delta", "response.reasoning_text.done");
+        assertThat(types).doesNotContain("response.reasoning_summary_text.delta");
     }
 
     @Test

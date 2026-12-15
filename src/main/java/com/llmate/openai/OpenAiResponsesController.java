@@ -88,6 +88,25 @@ public class OpenAiResponsesController {
             return Mono.fromCallable(() -> forwarder.create(body, tool, keep))
                     .subscribeOn(reactor.core.scheduler.Schedulers.boundedElastic());
         }
+        if (Boolean.TRUE.equals(body.get("background")) && Boolean.TRUE.equals(body.get("stream"))) {
+            // background + stream: the run is queued as a plain background call, then its events are streamed (response.queued
+            // first); the events are stored when the run ends, and GET /responses/{id}?stream=true&starting_after=N resumes them
+            Map<String, Object> queuedBody = new LinkedHashMap<>(body);
+            queuedBody.put("stream", false);
+            return responses(queuedBody, headers).map(entity -> {
+                if (!(entity.getBody() instanceof Map<?, ?> queued) || !"queued".equals(queued.get("status"))) {
+                    return entity;
+                }
+                @SuppressWarnings("unchecked")
+                Map<String, Object> resp = (Map<String, Object>) queued;
+                Map<String, Object> echoed = new LinkedHashMap<>(resp);
+                echoed.put("stream", true);
+                Flux<ServerSentEvent<String>> events = Flux.concat(
+                        Flux.just(ev(new int[] {0}, "response.queued", Map.of("response", echoed))),
+                        resume(String.valueOf(resp.get("id")), -1));
+                return ResponseEntity.ok().contentType(MediaType.TEXT_EVENT_STREAM).<Object>body(events);
+            });
+        }
         String convId = conversationId(body);
         List<Map<String, Object>> history = convId != null ? conversationHistory(convId) : historyOf(body);
         List<Decision> decisions = decisions(body, history);
@@ -174,7 +193,8 @@ public class OpenAiResponsesController {
                 LlmChatResponse r = chatFitting(req, truncate);
                 boolean cut = r.getChoices() != null && !r.getChoices().isEmpty() && r.getChoices().get(0).getFinishReason() != null
                         && Set.of("length", "max_tokens").contains(r.getChoices().get(0).getFinishReason().toLowerCase(Locale.ROOT));
-                List<Map<String, Object>> output = outputOf(r, customToolNames(body));
+                List<Map<String, Object>> output = new ArrayList<>(webSearchItems(body, r));
+                output.addAll(outputOf(r, customToolNames(body)));
                 Map<String, Object> resp = response(body, respId, r.getModel(), seconds(r),
                         cut ? "incomplete" : "completed", cut ? "max_output_tokens" : null, output, r.getUsage());
                 if (moderation != null) {
@@ -192,7 +212,7 @@ public class OpenAiResponsesController {
         return planFitting(req, truncate).map(plan ->OpenAiController.withRateLimit(ResponseEntity.ok(), gateway, plan.primary())
                 .contentType(MediaType.TEXT_EVENT_STREAM)
                 .header("x-llmate-primary", plan.primary())
-                .<Object>body(sse(plan.flux(), body, req.getModel(), respId, saver)));
+                .<Object>body(webSearchSse(plan.flux(), body, req.getModel(), respId, saver)));
     }
 
     /**
@@ -1179,7 +1199,8 @@ public class OpenAiResponsesController {
         }
         boolean cut = r.getChoices() != null && !r.getChoices().isEmpty() && r.getChoices().get(0).getFinishReason() != null
                 && Set.of("length", "max_tokens").contains(r.getChoices().get(0).getFinishReason().toLowerCase(Locale.ROOT));
-        List<Map<String, Object>> output = outputOf(r, customToolNames(body));
+        List<Map<String, Object>> output = new ArrayList<>(webSearchItems(body, r));
+        output.addAll(outputOf(r, customToolNames(body)));
         Map<String, Object> resp = response(body, respId, r.getModel(), created,
                 cut ? "incomplete" : "completed", cut ? "max_output_tokens" : null, output, r.getUsage());
         resp.put("background", true);
@@ -1260,6 +1281,7 @@ public class OpenAiResponsesController {
         boolean[] finished = {false};
         long deadline = System.currentTimeMillis() + RESUME_MAX_WAIT.toMillis();
         return Flux.interval(java.time.Duration.ZERO, java.time.Duration.ofMillis(100), reactor.core.scheduler.Schedulers.boundedElastic())
+                .onBackpressureDrop() // a slow reader skips ticks: each poll reads everything stored since the cursor
                 .takeWhile(t -> !finished[0])
                 .concatMap(t -> {
                     ResponseStore.Entry e = store.load(id).orElse(null);
@@ -1580,6 +1602,55 @@ public class OpenAiResponsesController {
         return body.get("tools") instanceof List<?> l && l.stream().anyMatch(t -> t instanceof Map<?, ?> m && "file_search".equals(m.get("type")));
     }
 
+    static boolean hasWebSearch(Map<String, Object> body) {
+        return body.get("tools") instanceof List<?> l && l.stream().anyMatch(t -> t instanceof Map<?, ?> m
+                && ("web_search".equals(m.get("type")) || "web_search_preview".equals(m.get("type"))));
+    }
+
+    /**
+     * The {@code web_search_call} item of a bridged web_search: the search runs upstream (web_search_options), so the item
+     * has no query. Its sources are the {@code url_citation} URLs, and only when {@code include} asks for them.
+     */
+    static Map<String, Object> webSearchItem(String id, String status, List<Map<String, Object>> annotations, boolean withSources) {
+        Map<String, Object> action = new LinkedHashMap<>();
+        action.put("type", "search");
+        if (withSources) {
+            List<Map<String, Object>> sources = new ArrayList<>();
+            Set<String> seen = new java.util.HashSet<>();
+            for (Map<String, Object> a : annotations) {
+                if ("url_citation".equals(a.get("type")) && a.get("url_citation") instanceof Map<?, ?> u
+                        && u.get("url") instanceof String url && seen.add(url)) {
+                    sources.add(Map.of("type", "url", "url", url));
+                }
+            }
+            action.put("sources", sources);
+        }
+        Map<String, Object> item = new LinkedHashMap<>();
+        item.put("id", id);
+        item.put("type", "web_search_call");
+        item.put("status", status);
+        item.put("action", action);
+        return item;
+    }
+
+    /** The web_search_call items that come before the answer of a request with web_search; none without the tool. */
+    static List<Map<String, Object>> webSearchItems(Map<String, Object> body, LlmChatResponse r) {
+        if (!hasWebSearch(body)) {
+            return List.of();
+        }
+        boolean withSources = body.get("include") instanceof List<?> inc && inc.contains("web_search_call.action.sources");
+        return List.of(webSearchItem(newId("ws_"), "completed", chatAnnotations(r), withSources));
+    }
+
+    /** The annotations of the first choice's message of a blocking answer (none when absent). */
+    static List<Map<String, Object>> chatAnnotations(LlmChatResponse r) {
+        if (r.getChoices() == null || r.getChoices().isEmpty() || r.getChoices().get(0).getMessage() == null
+                || r.getChoices().get(0).getMessage().getAnnotations() == null) {
+            return List.of();
+        }
+        return r.getChoices().get(0).getMessage().getAnnotations();
+    }
+
     private com.llmate.rag.LlmRagService rag;
     private com.llmate.mcp.McpRegistry mcp;
 
@@ -1617,9 +1688,6 @@ public class OpenAiResponsesController {
         }
         if (Boolean.TRUE.equals(b.get("background")) && Boolean.FALSE.equals(b.get("store"))) {
             throw new OpenAiController.OpenAiBadRequest("'background' requires 'store' to be true", "background", null);
-        }
-        if (Boolean.TRUE.equals(b.get("background")) && Boolean.TRUE.equals(b.get("stream"))) {
-            throw new OpenAiController.OpenAiBadRequest("'background' with 'stream' is not supported", "background", "unsupported_parameter");
         }
         Map<String, Object> c = new LinkedHashMap<>();
         for (String k : List.of("model", "temperature", "top_p", "user", "seed", "x_llmate", "stream")) {
@@ -1976,7 +2044,7 @@ public class OpenAiResponsesController {
         if (!signed.isEmpty()) {
             out.addAll(0, signed); // the signed thinking blocks carry the same text as reasoning, so they replace it
         } else if (reasoning != null && !reasoning.isEmpty()) {
-            out.add(0, reasoningItem(newId("rs_"), reasoning, "completed"));
+            out.add(0, reasoningTextItem(newId("rs_"), reasoning, "completed"));
         }
         return out;
     }
@@ -2418,6 +2486,14 @@ public class OpenAiResponsesController {
             }
             case "reasoning" -> {
                 pending.put("status", "in_progress");
+                if (isRawReasoning(item)) {
+                    String raw = String.valueOf(((Map<String, Object>) ((List<?>) item.get("content")).get(0)).get("text"));
+                    pending.put("content", List.of());
+                    out.add(ev(seq, "response.output_item.added", fields("output_index", idx, "item", pending)));
+                    out.add(ev(seq, "response.reasoning_text.delta", fields("item_id", id, "output_index", idx, "content_index", 0, "delta", raw)));
+                    out.add(ev(seq, "response.reasoning_text.done", fields("item_id", id, "output_index", idx, "content_index", 0, "text", raw)));
+                    break;
+                }
                 pending.put("summary", List.of());
                 String text = summaryText(item);
                 out.add(ev(seq, "response.output_item.added", fields("output_index", idx, "item", pending)));
@@ -2459,6 +2535,13 @@ public class OpenAiResponsesController {
                 out.add(ev(seq, "response.file_search_call.searching", fields("item_id", id, "output_index", idx)));
                 out.add(ev(seq, "response.file_search_call.completed", fields("item_id", id, "output_index", idx)));
             }
+            case "web_search_call" -> {
+                pending.put("status", "in_progress");
+                out.add(ev(seq, "response.output_item.added", fields("output_index", idx, "item", pending)));
+                out.add(ev(seq, "response.web_search_call.in_progress", fields("item_id", id, "output_index", idx)));
+                out.add(ev(seq, "response.web_search_call.searching", fields("item_id", id, "output_index", idx)));
+                out.add(ev(seq, "response.web_search_call.completed", fields("item_id", id, "output_index", idx)));
+            }
             default -> out.add(ev(seq, "response.output_item.added", fields("output_index", idx, "item", pending)));
         }
         out.add(ev(seq, "response.output_item.done", fields("output_index", idx, "item", item)));
@@ -2481,6 +2564,25 @@ public class OpenAiResponsesController {
         }
         out.add(ev(seq, "response.completed", Map.of("response", resp)));
         return out;
+    }
+
+    /**
+     * A streamed answer; with a bridged web_search, the web_search_call item is opened first (its events, then the answer
+     * at the next index). Its sources are not known yet, so they are left out of the streamed item.
+     */
+    static Flux<ServerSentEvent<String>> webSearchSse(Flux<LlmStreamChunk> chunks, Map<String, Object> req, String requestedModel,
+            String respId, Saver saver) {
+        if (!hasWebSearch(req)) {
+            return sse(chunks, req, requestedModel, respId, saver);
+        }
+        int[] seq = {0};
+        long created = System.currentTimeMillis() / 1000;
+        List<ServerSentEvent<String>> lead = new ArrayList<>();
+        lead.add(ev(seq, "response.created", Map.of("response", response(req, respId, requestedModel, created, "in_progress", null, List.of(), null))));
+        lead.add(ev(seq, "response.in_progress", Map.of("response", response(req, respId, requestedModel, created, "in_progress", null, List.of(), null))));
+        Map<String, Object> ws = webSearchItem(newId("ws_"), "completed", List.of(), false);
+        itemEvents(lead, seq, ws, 0);
+        return Flux.fromIterable(lead).concatWith(sse(chunks, req, requestedModel, respId, saver, seq, 1, List.of(ws), false, List.of()));
     }
 
     /**
@@ -2539,13 +2641,11 @@ public class OpenAiResponsesController {
                     reasoningIdx[0] = nextIdx[0]++;
                     reasoning.setLength(0);
                     out.add(ev(seq, "response.output_item.added", Map.of("output_index", reasoningIdx[0],
-                            "item", reasoningItem(reasoningId[0], "", "in_progress"))));
-                    out.add(ev(seq, "response.reasoning_summary_part.added", fields("item_id", reasoningId[0],
-                            "output_index", reasoningIdx[0], "summary_index", 0, "part", summaryPart(""))));
+                            "item", reasoningTextItem(reasoningId[0], "", "in_progress"))));
                 }
                 reasoning.append(r);
-                out.add(ev(seq, "response.reasoning_summary_text.delta", fields("item_id", reasoningId[0],
-                        "output_index", reasoningIdx[0], "summary_index", 0, "delta", r)));
+                out.add(ev(seq, "response.reasoning_text.delta", fields("item_id", reasoningId[0],
+                        "output_index", reasoningIdx[0], "content_index", 0, "delta", r)));
             }
             String d = c.getDeltaContent();
             if (d != null && !d.isEmpty()) {
@@ -2680,14 +2780,38 @@ public class OpenAiResponsesController {
         });
     }
 
-    /** Ends a streamed reasoning item: summary text, summary part and item done events; returns the completed item. */
+    /** Ends a streamed raw reasoning item: reasoning_text done and item done events; returns the completed item. */
     private static Map<String, Object> closeReasoning(List<ServerSentEvent<String>> out, int[] seq, String id, int idx, String text) {
-        out.add(ev(seq, "response.reasoning_summary_text.done", fields("item_id", id, "output_index", idx, "summary_index", 0, "text", text)));
-        out.add(ev(seq, "response.reasoning_summary_part.done", fields("item_id", id, "output_index", idx, "summary_index", 0,
-                "part", summaryPart(text))));
-        Map<String, Object> item = reasoningItem(id, text, "completed");
+        out.add(ev(seq, "response.reasoning_text.done", fields("item_id", id, "output_index", idx, "content_index", 0, "text", text)));
+        Map<String, Object> item = reasoningTextItem(id, text, "completed");
         out.add(ev(seq, "response.output_item.done", Map.of("output_index", idx, "item", item)));
         return item;
+    }
+
+    /**
+     * A {@code reasoning} output item holding the model's raw chain of thought ({@code reasoning_content}) as one
+     * {@code reasoning_text} content part; the summary stays empty. Empty text: no content yet.
+     */
+    static Map<String, Object> reasoningTextItem(String id, String text, String status) {
+        Map<String, Object> m = new LinkedHashMap<>();
+        m.put("id", id);
+        m.put("type", "reasoning");
+        m.put("status", status);
+        m.put("summary", List.of());
+        m.put("content", "completed".equals(status) || !text.isEmpty() ? List.of(reasoningTextPart(text)) : List.of());
+        return m;
+    }
+
+    private static Map<String, Object> reasoningTextPart(String text) {
+        Map<String, Object> p = new LinkedHashMap<>();
+        p.put("type", "reasoning_text");
+        p.put("text", text);
+        return p;
+    }
+
+    /** True for a {@code reasoning} item whose text is raw chain of thought in {@code content} (see {@link #reasoningTextItem}). */
+    static boolean isRawReasoning(Map<String, Object> item) {
+        return item.get("content") instanceof List<?> parts && !parts.isEmpty();
     }
 
     /** A {@code reasoning} output item with one {@code summary_text} part (empty text: no summary yet). */

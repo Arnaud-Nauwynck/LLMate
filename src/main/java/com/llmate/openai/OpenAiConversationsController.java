@@ -101,8 +101,9 @@ public class OpenAiConversationsController {
     }
 
     /**
-     * {@code include} values of the item endpoints (the spec's {@code IncludeEnum}). Stored items are returned in full,
-     * so a value adds nothing; an unknown value is a 400 in the OpenAI shape. Sent as {@code include} or {@code include[]}.
+     * {@code include} values of the item endpoints and of responses retrieve (the spec's {@code IncludeEnum}). Stored
+     * items and responses are returned in full, so a value adds only what was stored at creation; nothing is generated
+     * on read. An unknown value is a 400 in the OpenAI shape. Sent as {@code include} or {@code include[]}.
      */
     static final Set<String> INCLUDE_VALUES = Set.of("file_search_call.results", "web_search_call.results",
             "web_search_call.action.sources", "message.input_image.image_url", "computer_call_output.output.image_url",

@@ -110,7 +110,7 @@ public class OpenAiController {
         return gateway.chatStreamPlanAsync(req).map(plan -> withRateLimit(ResponseEntity.ok(), gateway, plan.primary())
                 .contentType(MediaType.TEXT_EVENT_STREAM)
                 .header("x-llmate-primary", plan.primary())
-                .<Object>body(sse(plan.flux(), req.getModel(), includeUsage, streamModeration)));
+                .<Object>body(withObfuscation(sse(plan.flux(), req.getModel(), includeUsage, streamModeration), body)));
     }
 
     /**
@@ -139,6 +139,11 @@ public class OpenAiController {
     static ResponseEntity.BodyBuilder withRateLimit(ResponseEntity.BodyBuilder b, LlmGateway gateway, String servedBy) {
         rateLimitHeaders(gateway.router().deployments(), servedBy).forEach(b::header);
         return b;
+    }
+
+    /** The stream with its {@code obfuscation} padding, unless the request turned it off (see {@link StreamObfuscation}). */
+    static Flux<ServerSentEvent<String>> withObfuscation(Flux<ServerSentEvent<String>> events, Map<String, Object> body) {
+        return StreamObfuscation.enabled(body) ? events.map(StreamObfuscation::apply) : events;
     }
 
     /** Chunks as {@code chat.completion.chunk} events, then the optional usage chunk, then {@code [DONE]}. */

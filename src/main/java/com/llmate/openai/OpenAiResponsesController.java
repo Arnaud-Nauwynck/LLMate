@@ -212,7 +212,7 @@ public class OpenAiResponsesController {
         return planFitting(req, truncate).map(plan ->OpenAiController.withRateLimit(ResponseEntity.ok(), gateway, plan.primary())
                 .contentType(MediaType.TEXT_EVENT_STREAM)
                 .header("x-llmate-primary", plan.primary())
-                .<Object>body(webSearchSse(plan.flux(), body, req.getModel(), respId, saver)));
+                .<Object>body(OpenAiController.withObfuscation(webSearchSse(plan.flux(), body, req.getModel(), respId, saver), body)));
     }
 
     /**
@@ -1258,6 +1258,9 @@ public class OpenAiResponsesController {
         if (up.isPresent()) {
             return up.get();
         }
+        // include values are checked as on the item endpoints; the stored response is returned in full, so a value
+        // adds only what was stored at creation (nothing is generated on retrieve)
+        OpenAiConversationsController.checkInclude(http);
         ResponseStore.Entry e = entry(id);
         if (Boolean.TRUE.equals(stream)) {
             return ResponseEntity.ok().contentType(MediaType.TEXT_EVENT_STREAM)
@@ -1711,6 +1714,13 @@ public class OpenAiResponsesController {
             throw new OpenAiController.OpenAiBadRequest("'access_programs' is not supported without a wire deployment",
                     "access_programs", "unsupported_parameter");
         }
+        if (b.get("personality") != null) {
+            // a model-owned style preset changes the answer; the bridge cannot apply it
+            throw new OpenAiController.OpenAiBadRequest("'personality' is not supported without a wire deployment",
+                    "personality", "unsupported_parameter");
+        }
+        // accepted and ignored (documented, not rejected): background_options (its completion window is not run by the
+        // bridge's own background executor), prompt_cache_options and storage_routing (hints the bridge does not act on)
         if (b.get("image") != null) {
             // request-level image options change generated images; the bridge generates none
             throw new OpenAiController.OpenAiBadRequest("'image' options are not supported without a wire deployment",

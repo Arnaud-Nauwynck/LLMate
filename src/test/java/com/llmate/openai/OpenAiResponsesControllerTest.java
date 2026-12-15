@@ -110,7 +110,8 @@ class OpenAiResponsesControllerTest {
                 Map.<String, Object>of("prompt", Map.of("id", "p")),
                 Map.<String, Object>of("context_management", List.of(Map.of("type", "compaction", "compact_threshold", 1000))),
                 Map.<String, Object>of("access_programs", Map.of("programs", List.of("p"))),
-                Map.<String, Object>of("image", Map.of("input_fidelity", "high")))) {
+                Map.<String, Object>of("image", Map.of("input_fidelity", "high")),
+                Map.<String, Object>of("personality", "friendly"))) {
             var b = new java.util.LinkedHashMap<String, Object>(body);
             b.putAll(bad);
             org.assertj.core.api.Assertions.assertThatThrownBy(() -> OpenAiResponsesController.toChatBody(b, List.of()))

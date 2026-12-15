@@ -34,6 +34,32 @@ class StrictToolsWireTest {
     }
 
     @Test
+    void mixedStrictToolsKeepTheirOwnStrictFlag() throws Exception {
+        AtomicReference<String> body = new AtomicReference<>();
+        HttpServer srv = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        srv.createContext("/", ex -> {
+            body.set(new String(ex.getRequestBody().readAllBytes(), StandardCharsets.UTF_8));
+            byte[] out = ANSWER.getBytes(StandardCharsets.UTF_8);
+            ex.getResponseHeaders().add("Content-Type", "application/json");
+            ex.sendResponseHeaders(200, out.length);
+            ex.getResponseBody().write(out);
+            ex.close();
+        });
+        srv.start();
+        try {
+            var adapter = new GenericOpenAiCompatibleAdapter(Deployment.builder("d1", "g", "openai-compatible", "m")
+                    .apiKey("k").baseUrl("http://127.0.0.1:" + srv.getAddress().getPort()).build());
+            adapter.chat(LlmChatRequest.builder().model("m").message(LlmMessage.user("hi"))
+                    .tools(List.of(tool("a", true), tool("b", false))).build());
+            // wire path: the tool definitions go as given, one strict flag per tool
+            assertThat(body.get()).contains("\"strict\":true").contains("\"strict\":false");
+            assertThat(body.get().indexOf("\"strict\":true")).isLessThan(body.get().indexOf("\"name\":\"b\""));
+        } finally {
+            srv.stop(0);
+        }
+    }
+
+    @Test
     void strictIsSentOnlyWhenEveryToolAsksForIt() throws Exception {
         AtomicReference<String> body = new AtomicReference<>();
         HttpServer srv = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
@@ -54,7 +80,7 @@ class StrictToolsWireTest {
             assertThat(body.get()).contains("\"strict\":true").doesNotContain("\"strict\":false");
 
             adapter.chat(LlmChatRequest.builder().model("m").message(LlmMessage.user("hi"))
-                    .tools(List.of(tool("a", true), tool("b", null))).build());
+                    .tools(List.of(tool("a", null), tool("b", false))).build());
             assertThat(body.get()).doesNotContain("\"strict\":true");
         } finally {
             srv.stop(0);

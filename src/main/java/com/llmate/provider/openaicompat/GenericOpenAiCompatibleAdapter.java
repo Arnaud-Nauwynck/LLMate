@@ -143,10 +143,14 @@ public class GenericOpenAiCompatibleAdapter extends OpenAiCompatibleProviderAdap
     };
   }
 
-  /** Requests that set image_url.detail go through the wire client (Spring AI drops it); the rest stay on Spring AI. */
+  /**
+   * Requests that set image_url.detail, or mix strict and non-strict tools, go through the wire client (Spring AI drops the
+   * first and applies one strict flag to all tools); the rest stay on Spring AI.
+   */
   @Override
   public com.llmate.model.LlmChatResponse chat(com.llmate.model.LlmChatRequest request) {
-    if (com.llmate.provider.openai.OpenAiProviderAdapter.hasImageDetail(request)) {
+    if (com.llmate.provider.openai.OpenAiProviderAdapter.hasImageDetail(request)
+        || com.llmate.provider.OpenAiChatSupport.mixedStrict(request)) {
       return detailWire.chat(request);
     }
     return super.chat(request);
@@ -155,6 +159,7 @@ public class GenericOpenAiCompatibleAdapter extends OpenAiCompatibleProviderAdap
   @Override
   public reactor.core.publisher.Flux<com.llmate.model.LlmStreamChunk> chatStream(com.llmate.model.LlmChatRequest request) {
     if (com.llmate.provider.openai.OpenAiProviderAdapter.hasImageDetail(request)
+        || com.llmate.provider.OpenAiChatSupport.mixedStrict(request)
         || com.llmate.provider.OpenAiChatSupport.audioOutputRequested(request)) {
       return detailWire.chatStream(request);
     }

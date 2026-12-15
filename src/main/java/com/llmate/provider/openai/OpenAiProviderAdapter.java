@@ -242,9 +242,9 @@ public class OpenAiProviderAdapter implements LlmProviderAdapter {
         return request.getProviderOptions() != null && Boolean.TRUE.equals(request.getProviderOptions().get("logprobs"));
     }
 
-    /** Requests the Spring AI model cannot serve in full go to the wire client. */
+    /** Requests the Spring AI model cannot serve in full go to the wire client (mixed strict tools: one flag for all). */
     static boolean needsWire(LlmChatRequest request) {
-        return hasImageDetail(request) || wantsLogprobs(request);
+        return hasImageDetail(request) || wantsLogprobs(request) || com.llmate.provider.OpenAiChatSupport.mixedStrict(request);
     }
 
     @Override

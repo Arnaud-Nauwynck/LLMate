@@ -340,6 +340,28 @@ public final class OpenAiChatSupport {
     }
 
     /**
+     * True when some function tools ask for {@code strict:true} and others do not. Spring AI cannot send that (one flag for
+     * all tools), so such a request goes to the wire client, which forwards the tool definitions as given.
+     */
+    public static boolean mixedStrict(LlmChatRequest req) {
+        boolean strict = false;
+        boolean notStrict = false;
+        if (req.getTools() == null) {
+            return false;
+        }
+        for (Map<String, Object> t : req.getTools()) {
+            if (t.get("function") instanceof Map<?, ?> fn && fn.get("name") != null) {
+                if (Boolean.TRUE.equals(fn.get("strict"))) {
+                    strict = true;
+                } else {
+                    notStrict = true;
+                }
+            }
+        }
+        return strict && notStrict;
+    }
+
+    /**
      * Normalised OpenAI {@code tool_choice}: {@code auto}, {@code none}, {@code required}, {@code function:<name>} for a named
      * function ({@code {"type":"function","function":{"name":..}}}); null when absent or not understood.
      */

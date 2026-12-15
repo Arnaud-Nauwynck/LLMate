@@ -51,13 +51,19 @@ final class ResponsesForwarder {
         this.affinity = affinity;
     }
 
+    /** Shell tools the client executes (local_shell, shell with a local environment): the bridge turns them into function calls. */
+    private static boolean clientShell(Map<?, ?> tool) {
+        return "local_shell".equals(tool.get("type")) || "apply_patch".equals(tool.get("type"))
+                || "shell".equals(tool.get("type")) && tool.get("environment") instanceof Map<?, ?> e && "local".equals(e.get("type"));
+    }
+
     /** The type of the first tool the bridge cannot run, if any. */
     static Optional<String> hostedTool(Map<String, Object> body) {
         if (!(body.get("tools") instanceof List<?> tools)) {
             return Optional.empty();
         }
         for (Object t : tools) {
-            if (t instanceof Map<?, ?> m && !BRIDGED_TOOLS.contains(String.valueOf(m.get("type")))) {
+            if (t instanceof Map<?, ?> m && !BRIDGED_TOOLS.contains(String.valueOf(m.get("type"))) && !clientShell(m)) {
                 return Optional.of(String.valueOf(m.get("type")));
             }
         }

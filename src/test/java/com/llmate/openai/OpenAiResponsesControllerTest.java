@@ -389,6 +389,97 @@ class OpenAiResponsesControllerTest {
     }
 
     @Test
+    void shellToolsAreBridgedAsFunctionsAndAnsweredAsShellCalls() throws Exception {
+        Map<String, Object> body = Map.of("model", "m", "input", List.of(
+                Map.of("role", "user", "content", "list files"),
+                Map.of("type", "shell_call", "call_id", "s0", "action", Map.of("commands", List.of("ls"))),
+                Map.of("type", "shell_call_output", "call_id", "s0", "output", List.of(
+                        Map.of("stdout", "a.txt", "stderr", "", "outcome", Map.of("type", "exit", "exit_code", 0)))),
+                Map.of("type", "local_shell_call", "call_id", "l0", "action", Map.of("type", "exec", "command", List.of("pwd"))),
+                Map.of("type", "local_shell_call_output", "id", "l0", "output", "/tmp")),
+                "tools", List.of(Map.of("type", "shell", "environment", Map.of("type", "local")), Map.of("type", "local_shell")),
+                "tool_choice", Map.of("type", "shell"));
+        Map<String, Object> chat = OpenAiResponsesController.toChatBody(body, List.of());
+        List<?> tools = (List<?>) chat.get("tools");
+        assertThat(((Map<?, ?>) ((Map<?, ?>) tools.get(0)).get("function")).get("name")).isEqualTo("shell");
+        assertThat(((Map<?, ?>) ((Map<?, ?>) tools.get(1)).get("function")).get("name")).isEqualTo("local_shell");
+        assertThat(chat.get("tool_choice")).isEqualTo(Map.of("type", "function", "function", Map.of("name", "shell")));
+        List<?> msgs = (List<?>) chat.get("messages");
+        Map<?, ?> replayed = (Map<?, ?>) ((List<?>) ((Map<?, ?>) msgs.get(1)).get("tool_calls")).get(0);
+        assertThat(((Map<?, ?>) replayed.get("function")).get("name")).isEqualTo("shell");
+        assertThat(((Map<?, ?>) replayed.get("function")).get("arguments")).isEqualTo("{\"commands\":[\"ls\"]}");
+        assertThat(((Map<?, ?>) msgs.get(2)).get("content").toString()).contains("stdout:\na.txt").contains("exit code: 0");
+        assertThat(((Map<?, ?>) msgs.get(2)).get("tool_call_id")).isEqualTo("s0");
+        assertThat(((Map<?, ?>) msgs.get(4)).get("tool_call_id")).isEqualTo("l0");
+        assertThat(((Map<?, ?>) msgs.get(4)).get("content")).isEqualTo("/tmp");
+
+        var f = RouterTestSupportAccess.scriptedToolThenText("a", "shell", "{\"commands\":[\"ls -l\"],\"timeout_ms\":500}", "unused");
+        String out = call(mvc(f), "{\"model\":\"a/m\",\"input\":\"x\",\"tools\":[{\"type\":\"shell\",\"environment\":{\"type\":\"local\"}}]}");
+        assertThat(out).contains("\"type\":\"shell_call\"").contains("\"commands\":[\"ls -l\"]").contains("\"timeout_ms\":500")
+                .contains("\"environment\":{\"type\":\"local\"}").contains("\"id\":\"sh_").doesNotContain("\"arguments\"");
+
+        var call = new LlmToolCall("c1", "local_shell", "{\"command\":[\"ls\"]}");
+        var chunks = Flux.just(new LlmStreamChunk("s", "a", "m", "", false, null, null, List.of(call)),
+                LlmStreamChunk.done("s", "a", "m", LlmUsage.of(3, 2)));
+        var events = OpenAiResponsesController.sse(chunks, Map.of("model", "m", "tools", List.of(Map.of("type", "local_shell"))),
+                "m", "resp_1", (r, a) -> { }).collectList().block();
+        assertThat(events.get(events.size() - 1).data()).contains("\"type\":\"local_shell_call\"").contains("\"command\":[\"ls\"]");
+    }
+
+    @Test
+    void applyPatchToolIsBridgedAsFunctionAndAnsweredAsApplyPatchCall() throws Exception {
+        Map<String, Object> op = Map.of("type", "update_file", "path", "a.txt", "diff", "@@\n-a\n+b");
+        Map<String, Object> body = Map.of("model", "m", "input", List.of(
+                Map.of("role", "user", "content", "patch"),
+                Map.of("type", "apply_patch_call", "call_id", "p0", "status", "completed", "operation", op),
+                Map.of("type", "apply_patch_call_output", "call_id", "p0", "status", "failed", "output", "no such file")),
+                "tools", List.of(Map.of("type", "apply_patch")), "tool_choice", Map.of("type", "apply_patch"));
+        Map<String, Object> chat = OpenAiResponsesController.toChatBody(body, List.of());
+        Map<?, ?> fn = (Map<?, ?>) ((Map<?, ?>) ((List<?>) chat.get("tools")).get(0)).get("function");
+        assertThat(fn.get("name")).isEqualTo("apply_patch");
+        assertThat(chat.get("tool_choice")).isEqualTo(Map.of("type", "function", "function", Map.of("name", "apply_patch")));
+        List<?> msgs = (List<?>) chat.get("messages");
+        Map<?, ?> replayed = (Map<?, ?>) ((List<?>) ((Map<?, ?>) msgs.get(1)).get("tool_calls")).get(0);
+        assertThat(((Map<?, ?>) replayed.get("function")).get("arguments").toString()).contains("\"operation\"").contains("a.txt");
+        assertThat(((Map<?, ?>) msgs.get(2)).get("content")).isEqualTo("status: failed\nno such file");
+
+        var f = RouterTestSupportAccess.scriptedToolThenText("a", "apply_patch",
+                "{\"operation\":{\"type\":\"delete_file\",\"path\":\"x.txt\"}}", "unused");
+        String out = call(mvc(f), "{\"model\":\"a/m\",\"input\":\"x\",\"tools\":[{\"type\":\"apply_patch\"}]}");
+        assertThat(out).contains("\"type\":\"apply_patch_call\"").contains("\"operation\":{\"type\":\"delete_file\",\"path\":\"x.txt\"}")
+                .contains("\"id\":\"apc_").doesNotContain("custom_tool_call");
+    }
+
+    @Test
+    void streamCutByLengthEndsWithResponseIncomplete() {
+        var chunks = Flux.just(new LlmStreamChunk("s", "a", "m", "par", false, null, null, null),
+                new LlmStreamChunk("s", "a", "m", "", true, LlmUsage.of(3, 2), null, null, "length"));
+        var events = OpenAiResponsesController.sse(chunks, Map.of("model", "m", "max_output_tokens", 2), "m", "resp_1",
+                (r, a) -> { }).collectList().block();
+        var last = events.get(events.size() - 1);
+        assertThat(last.event()).isEqualTo("response.incomplete");
+        assertThat(last.data()).contains("\"status\":\"incomplete\"").contains("\"reason\":\"max_output_tokens\"");
+        assertThat(events.stream().map(e -> e.event())).doesNotContain("response.completed");
+    }
+
+    @Test
+    void refusalIsAContentPartWithRefusalEvents() {
+        var msg = new com.llmate.model.LlmMessage(MessageRole.ASSISTANT, "", null, null, null);
+        msg.setRefusal("I cannot help with that.");
+        var resp = new com.llmate.model.LlmChatResponse("id", "a", "m", List.of(new com.llmate.model.LlmChoice(0, msg, "stop")),
+                LlmUsage.of(1, 1), java.time.Instant.now());
+        var output = OpenAiResponsesController.outputOf(resp, java.util.Set.of());
+        @SuppressWarnings("unchecked")
+        var content = (List<Map<String, Object>>) output.get(0).get("content");
+        assertThat(content).containsExactly(Map.of("type", "refusal", "refusal", "I cannot help with that."));
+
+        var events = new java.util.ArrayList<org.springframework.http.codec.ServerSentEvent<String>>();
+        OpenAiResponsesController.itemEvents(events, new int[] {0}, output.get(0), 0);
+        assertThat(events.stream().map(e -> e.event()).toList()).containsSubsequence("response.content_part.added",
+                "response.refusal.delta", "response.refusal.done", "response.content_part.done");
+    }
+
+    @Test
     void signedReasoningAnswerIsReplayedAsThinkingBlockOnPreviousResponseId() throws Exception {
         // LLMate_work-g0c.2: the stored turn of a signed reasoning answer keeps its thinking block for the next turn
         var thinking = List.<Map<String, Object>>of(Map.of("type", "thinking", "thinking", "Add six and seven.",

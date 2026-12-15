@@ -745,7 +745,7 @@ public class OpenAiResponsesController {
             Saver capture = (resp, answer) -> fin[0] = resp;
             boolean failed = false;
             for (ServerSentEvent<String> e : sse(chunks, body, requested, respId, capture, seq, before, output, false, List.of()).toIterable()) {
-                if ("response.completed".equals(e.event())) {
+                if ("response.completed".equals(e.event()) || "response.incomplete".equals(e.event())) {
                     continue;
                 }
                 failed |= "error".equals(e.event());
@@ -757,7 +757,7 @@ public class OpenAiResponsesController {
             List<Map<String, Object>> roundOutput = new ArrayList<>((List<Map<String, Object>>) fin[0].get("output"));
             List<Map<String, Object>> roundItems = roundOutput.subList(before, roundOutput.size());
             boolean ownCalls = roundItems.stream()
-                    .anyMatch(i -> "function_call".equals(i.get("type")) || "custom_tool_call".equals(i.get("type")));
+                    .anyMatch(i -> "function_call".equals(i.get("type")) || "custom_tool_call".equals(i.get("type")) || isShellCall(i));
             // a gated call wins over the model's own calls of the round, as in the blocking loop (it must not be dropped)
             boolean gated = mcpCalls.stream().anyMatch(c -> setup.bindings().get(c.name()).approval());
             if (mcpCalls.isEmpty() || (!gated && (ownCalls || (cap != null && executed >= cap)))) {
@@ -778,7 +778,7 @@ public class OpenAiResponsesController {
                     done = new LinkedHashMap<>(fin[0]);
                     done.put("output", new ArrayList<>(output));
                 }
-                sink.next(ev(seq, "response.completed", Map.of("response", done)));
+                sink.next(finalEvent(seq, done));
                 saver.save(done, answerOf(roundOutput));
                 return;
             }
@@ -1371,7 +1371,8 @@ public class OpenAiResponsesController {
 
     /** Stored item types {@link #addItem} turns into chat messages. */
     private static final Set<String> REPLAYED_TYPES = Set.of("message", "function_call", "custom_tool_call",
-            "function_call_output", "custom_tool_call_output", "compaction");
+            "function_call_output", "custom_tool_call_output", "compaction", "shell_call", "shell_call_output",
+            "local_shell_call", "local_shell_call_output", "apply_patch_call", "apply_patch_call_output");
 
     /** Appends the request's input items and the answer's output items to a conversation (forwarded calls). */
     private void appendItems(String convId, List<Map<String, Object>> inputs, List<Map<String, Object>> output) {
@@ -1442,6 +1443,8 @@ public class OpenAiResponsesController {
                 calls.add(new LlmToolCall((String) it.get("call_id"), (String) it.get("name"), (String) it.get("arguments")));
             } else if ("custom_tool_call".equals(it.get("type"))) {
                 calls.add(new LlmToolCall((String) it.get("call_id"), (String) it.get("name"), wrapCustomInput(it.get("input"))));
+            } else if (isShellCall(it)) {
+                calls.add(shellCallOf(it));
             }
         }
         return calls;
@@ -1468,6 +1471,8 @@ public class OpenAiResponsesController {
                 calls.add(new LlmToolCall((String) it.get("call_id"), (String) it.get("name"), (String) it.get("arguments")));
             } else if ("custom_tool_call".equals(it.get("type"))) {
                 calls.add(new LlmToolCall((String) it.get("call_id"), (String) it.get("name"), wrapCustomInput(it.get("input"))));
+            } else if (isShellCall(it)) {
+                calls.add(shellCallOf(it));
             }
         }
         Map<String, Object> m = assistantMessage(text.toString(), calls);
@@ -1529,6 +1534,12 @@ public class OpenAiResponsesController {
                         case "custom_tool_call" -> "ctc_";
                         case "custom_tool_call_output" -> "ctco_";
                         case "compaction" -> "cmp_";
+                        case "shell_call" -> "sh_";
+                        case "shell_call_output" -> "sho_";
+                        case "local_shell_call" -> "lsh_";
+                        case "local_shell_call_output" -> "lsho_";
+                        case "apply_patch_call" -> "apc_";
+                        case "apply_patch_call_output" -> "apco_";
                         default -> "fco_";
                     }));
                 }
@@ -1707,6 +1718,10 @@ public class OpenAiResponsesController {
                     out.add(customAsFunction(tm));
                     continue;
                 }
+                if (SHELL_TOOL_TYPES.contains(tm.get("type"))) {
+                    out.add(shellAsFunction((String) tm.get("type")));
+                    continue;
+                }
                 if (!"function".equals(tm.get("type"))) {
                     throw new OpenAiController.OpenAiBadRequest("tool type '" + tm.get("type") + "' is not supported (function tools only)",
                             "tools", "unsupported_parameter");
@@ -1726,6 +1741,8 @@ public class OpenAiResponsesController {
         Object tc = b.get("tool_choice");
         if (tc instanceof Map<?, ?> m && ("function".equals(m.get("type")) || "custom".equals(m.get("type"))) && m.get("name") != null) {
             c.put("tool_choice", Map.of("type", "function", "function", Map.of("name", m.get("name"))));
+        } else if (tc instanceof Map<?, ?> m && SHELL_TOOL_TYPES.contains(m.get("type"))) {
+            c.put("tool_choice", Map.of("type", "function", "function", Map.of("name", m.get("type"))));
         } else if (tc != null) {
             c.put("tool_choice", tc);
         }
@@ -1784,6 +1801,12 @@ public class OpenAiResponsesController {
                     m.put("tool_calls", new ArrayList<>(List.of(call)));
                     messages.add(m);
                 }
+            }
+            case "shell_call", "local_shell_call", "apply_patch_call" -> addItem(messages, shellAsFunctionCall(item));
+            case "shell_call_output", "local_shell_call_output", "apply_patch_call_output" -> {
+                Map<String, Object> m = msg("tool", shellOutputText(item));
+                m.put("tool_call_id", item.get("call_id") != null ? item.get("call_id") : item.get("id"));
+                messages.add(m);
             }
             case "function_call_output", "custom_tool_call_output" -> {
                 Map<String, Object> m = msg("tool", item.get("output") == null ? "" : item.get("output").toString());
@@ -1909,9 +1932,11 @@ public class OpenAiResponsesController {
         List<LlmToolCall> calls = List.of();
         List<Map<String, Object>> annotations = null;
         String reasoning = null;
+        String refusal = null;
         List<Map<String, Object>> thinkingBlocks = null;
         if (r.getChoices() != null && !r.getChoices().isEmpty() && r.getChoices().get(0).getMessage() != null) {
             LlmMessage m = r.getChoices().get(0).getMessage();
+            refusal = m.getRefusal() == null || m.getRefusal().isBlank() ? null : m.getRefusal();
             text = m.getContent() == null ? "" : m.getContent();
             reasoning = m.getReasoningContent();
             thinkingBlocks = m.getThinkingBlocks();
@@ -1919,10 +1944,19 @@ public class OpenAiResponsesController {
             annotations = m.getAnnotations();
         }
         List<Map<String, Object>> out = items(text, calls, custom);
+        if (refusal != null && !out.isEmpty() && "message".equals(out.get(0).get("type"))) {
+            // the refusal is a content part next to the text (none when the model only refused)
+            List<Object> content = new ArrayList<>();
+            if (!text.isEmpty()) {
+                content.addAll((List<?>) out.get(0).get("content"));
+            }
+            content.add(refusalPart(refusal));
+            out.get(0).put("content", content);
+        }
         if (annotations != null && !out.isEmpty() && "message".equals(out.get(0).get("type"))) {
             @SuppressWarnings("unchecked")
             List<Map<String, Object>> content = (List<Map<String, Object>>) out.get(0).get("content");
-            if (!content.isEmpty()) {
+            if (!content.isEmpty() && "output_text".equals(content.get(0).get("type"))) {
                 content.get(0).put("annotations", outputAnnotations(annotations));
             }
         }
@@ -1975,6 +2009,9 @@ public class OpenAiResponsesController {
             for (Object o : l) {
                 if (o instanceof Map<?, ?> t && "custom".equals(t.get("type")) && t.get("name") instanceof String n && !n.isEmpty()) {
                     out.add(n);
+                } else if (o instanceof Map<?, ?> t && SHELL_TOOL_TYPES.contains(t.get("type"))) {
+                    out.add((String) t.get("type")); // the shell function carries the tool type as its name
+                    out.add(BUILTIN_MARK + t.get("type")); // told apart from a custom tool of the same name
                 }
             }
         }
@@ -2033,6 +2070,9 @@ public class OpenAiResponsesController {
         if (!custom.contains(t.name())) {
             return functionCallItem(newId("fc_"), t, status);
         }
+        if (isBuiltinShell(t.name(), custom)) {
+            return shellCallItem(t, status);
+        }
         Map<String, Object> m = new LinkedHashMap<>();
         m.put("id", newId("ctc_"));
         m.put("type", "custom_tool_call");
@@ -2043,6 +2083,178 @@ public class OpenAiResponsesController {
         return m;
     }
 
+    // ── client-executed shell tools (shell with a local environment, local_shell) as function calls ──
+
+    private static final Set<String> SHELL_TOOL_TYPES = Set.of("shell", "local_shell", "apply_patch");
+
+    private static final String BUILTIN_MARK = "builtin:";
+
+    private static boolean isBuiltinShell(String name, Set<String> custom) {
+        return SHELL_TOOL_TYPES.contains(name) && custom.contains(BUILTIN_MARK + name);
+    }
+
+    private static boolean isShellCall(Map<String, Object> item) {
+        return "shell_call".equals(item.get("type")) || "local_shell_call".equals(item.get("type"))
+                || "apply_patch_call".equals(item.get("type"));
+    }
+
+    /** The function a chat model sees for a shell tool; its name is the tool type. */
+    static Map<String, Object> shellAsFunction(String type) {
+        Map<String, Object> props = new LinkedHashMap<>();
+        Map<String, Object> params = new LinkedHashMap<>();
+        String description;
+        if ("apply_patch".equals(type)) {
+            Map<String, Object> op = new LinkedHashMap<>();
+            op.put("type", "object");
+            op.put("properties", Map.of(
+                    "type", Map.of("type", "string", "enum", List.of("create_file", "update_file", "delete_file")),
+                    "path", Map.of("type", "string", "description", "File path relative to the workspace root"),
+                    "diff", Map.of("type", "string", "description", "Diff to apply (omitted for delete_file)")));
+            op.put("required", List.of("type", "path"));
+            props.put("operation", op);
+            params.put("required", List.of("operation"));
+            description = "Create, update or delete a file with a diff. The client applies it and reports the outcome.";
+        } else if ("shell".equals(type)) {
+            props.put("commands", Map.of("type", "array", "items", Map.of("type", "string"), "description", "Shell commands to run"));
+            props.put("timeout_ms", Map.of("type", "integer", "description", "Optional timeout in milliseconds"));
+            props.put("max_output_length", Map.of("type", "integer", "description", "Optional maximum characters of output per command"));
+            params.put("required", List.of("commands"));
+            description = "Run shell commands on the user's machine. The client executes them and returns stdout, stderr and the exit code.";
+        } else {
+            props.put("command", Map.of("type", "array", "items", Map.of("type", "string"), "description", "Command and arguments (argv)"));
+            props.put("env", Map.of("type", "object", "additionalProperties", Map.of("type", "string"), "description", "Environment variables"));
+            props.put("timeout_ms", Map.of("type", "integer", "description", "Optional timeout in milliseconds"));
+            props.put("working_directory", Map.of("type", "string", "description", "Optional working directory"));
+            props.put("user", Map.of("type", "string", "description", "Optional user to run as"));
+            params.put("required", List.of("command"));
+            description = "Run a command on the user's machine. The client executes it and returns its output.";
+        }
+        params.put("type", "object");
+        params.put("properties", props);
+        Map<String, Object> fn = new LinkedHashMap<>();
+        fn.put("name", type);
+        fn.put("description", description);
+        fn.put("parameters", params);
+        return Map.of("type", "function", "function", fn);
+    }
+
+    /** {@code shell_call} / {@code local_shell_call} item of a function call to the shell function. */
+    private static Map<String, Object> shellCallItem(LlmToolCall t, String status) {
+        Map<String, Object> args = new LinkedHashMap<>();
+        if ("completed".equals(status)) {
+            try {
+                if (t.arguments() != null && !t.arguments().isEmpty() && MAPPER.readValue(t.arguments(), Object.class) instanceof Map<?, ?> m) {
+                    m.forEach((k, v) -> args.put(String.valueOf(k), v));
+                }
+            } catch (Exception e) {
+                // malformed arguments: an empty action
+            }
+        }
+        if ("apply_patch".equals(t.name())) {
+            Map<String, Object> ap = new LinkedHashMap<>();
+            ap.put("id", newId("apc_"));
+            ap.put("type", "apply_patch_call");
+            ap.put("call_id", t.id());
+            ap.put("status", status);
+            ap.put("operation", args.getOrDefault("operation", Map.of()));
+            return ap;
+        }
+        boolean local = "local_shell".equals(t.name());
+        Map<String, Object> action = new LinkedHashMap<>();
+        Map<String, Object> m = new LinkedHashMap<>();
+        m.put("id", newId(local ? "lsh_" : "sh_"));
+        m.put("type", local ? "local_shell_call" : "shell_call");
+        m.put("call_id", t.id());
+        if (local) {
+            action.put("type", "exec");
+            action.put("command", args.getOrDefault("command", List.of()));
+            action.put("env", args.getOrDefault("env", Map.of()));
+            action.put("timeout_ms", args.get("timeout_ms"));
+            action.put("user", args.get("user"));
+            action.put("working_directory", args.get("working_directory"));
+        } else {
+            action.put("commands", args.getOrDefault("commands", List.of()));
+            action.put("timeout_ms", args.get("timeout_ms"));
+            action.put("max_output_length", args.get("max_output_length"));
+            m.put("environment", Map.of("type", "local"));
+        }
+        m.put("action", action);
+        m.put("status", status);
+        return m;
+    }
+
+    /** The chat tool call a shell call item stands for. */
+    private static LlmToolCall shellCallOf(Map<String, Object> item) {
+        Map<String, Object> call = shellAsFunctionCall(item);
+        @SuppressWarnings("unchecked")
+        Map<String, Object> fn = (Map<String, Object>) call.get("function");
+        return new LlmToolCall((String) call.get("call_id"), (String) fn.get("name"), (String) fn.get("arguments"));
+    }
+
+    /** A shell call item as the {@code function_call} item replayed to the chat model. */
+    private static Map<String, Object> shellAsFunctionCall(Map<String, Object> item) {
+        boolean local = "local_shell_call".equals(item.get("type"));
+        boolean patch = "apply_patch_call".equals(item.get("type"));
+        Map<String, Object> args = new LinkedHashMap<>();
+        if (patch) {
+            args.put("operation", item.get("operation") == null ? Map.of() : item.get("operation"));
+        } else if (item.get("action") instanceof Map<?, ?> a) {
+            a.forEach((k, v) -> {
+                if (v != null && !"type".equals(k)) {
+                    args.put(String.valueOf(k), v);
+                }
+            });
+        }
+        Map<String, Object> m = new LinkedHashMap<>();
+        m.put("type", "function_call");
+        m.put("call_id", item.get("call_id") != null ? item.get("call_id") : item.get("id"));
+        m.put("name", patch ? "apply_patch" : local ? "local_shell" : "shell");
+        try {
+            m.put("arguments", MAPPER.writeValueAsString(args));
+        } catch (Exception e) {
+            throw new IllegalStateException(e);
+        }
+        Map<String, Object> fn = new LinkedHashMap<>();
+        fn.put("name", m.get("name"));
+        fn.put("arguments", m.get("arguments"));
+        m.put("function", fn);
+        return m;
+    }
+
+    /** The text a chat model reads for a shell output item. */
+    private static String shellOutputText(Map<String, Object> item) {
+        if ("apply_patch_call_output".equals(item.get("type"))) {
+            return "status: " + item.get("status") + (item.get("output") == null ? "" : "\n" + item.get("output"));
+        }
+        if (item.get("output") instanceof String s) {
+            return s; // local_shell_call_output
+        }
+        StringBuilder sb = new StringBuilder();
+        if (item.get("output") instanceof List<?> chunks) {
+            for (Object o : chunks) {
+                if (!(o instanceof Map<?, ?> c)) {
+                    continue;
+                }
+                if (sb.length() > 0) {
+                    sb.append('\n');
+                }
+                sb.append("stdout:\n").append(c.get("stdout") == null ? "" : c.get("stdout"))
+                        .append("\nstderr:\n").append(c.get("stderr") == null ? "" : c.get("stderr")).append('\n');
+                if (c.get("outcome") instanceof Map<?, ?> oc && "timeout".equals(oc.get("type"))) {
+                    sb.append("timed out");
+                } else if (c.get("outcome") instanceof Map<?, ?> oc) {
+                    sb.append("exit code: ").append(oc.get("exit_code"));
+                }
+            }
+        }
+        return sb.toString();
+    }
+
+    /** {@code response.incomplete} for a response cut short, else {@code response.completed}. */
+    private static ServerSentEvent<String> finalEvent(int[] seq, Map<String, Object> resp) {
+        return ev(seq, "incomplete".equals(resp.get("status")) ? "response.incomplete" : "response.completed", Map.of("response", resp));
+    }
+
     private static Map<String, Object> messageItem(String id, String text, String status) {
         Map<String, Object> m = new LinkedHashMap<>();
         m.put("id", id);
@@ -2051,6 +2263,13 @@ public class OpenAiResponsesController {
         m.put("role", "assistant");
         m.put("content", "completed".equals(status) || !text.isEmpty() ? List.of(textPart(text)) : List.of());
         return m;
+    }
+
+    private static Map<String, Object> refusalPart(String refusal) {
+        Map<String, Object> p = new LinkedHashMap<>();
+        p.put("type", "refusal");
+        p.put("refusal", refusal);
+        return p;
     }
 
     private static Map<String, Object> textPart(String text) {
@@ -2132,6 +2351,15 @@ public class OpenAiResponsesController {
                 out.add(ev(seq, "response.output_item.added", fields("output_index", idx, "item", pending)));
                 int ci = 0;
                 for (Map<String, Object> part : (List<Map<String, Object>>) item.get("content")) {
+                    if ("refusal".equals(part.get("type"))) {
+                        out.add(ev(seq, "response.content_part.added", fields("item_id", id, "output_index", idx, "content_index", ci,
+                                "part", refusalPart(""))));
+                        out.add(ev(seq, "response.refusal.delta", fields("item_id", id, "output_index", idx, "content_index", ci, "delta", part.get("refusal"))));
+                        out.add(ev(seq, "response.refusal.done", fields("item_id", id, "output_index", idx, "content_index", ci, "refusal", part.get("refusal"))));
+                        out.add(ev(seq, "response.content_part.done", fields("item_id", id, "output_index", idx, "content_index", ci, "part", part)));
+                        ci++;
+                        continue;
+                    }
                     String text = String.valueOf(part.get("text"));
                     out.add(ev(seq, "response.content_part.added", fields("item_id", id, "output_index", idx, "content_index", ci,
                             "part", textPart(""))));
@@ -2242,6 +2470,7 @@ public class OpenAiResponsesController {
         // completed items by output_index (reasoning and message may be interleaved, so the order is kept explicitly)
         java.util.TreeMap<Integer, Map<String, Object>> done = new java.util.TreeMap<>();
         Set<String> custom = customToolNames(req);
+        String[] finish = {null};
 
         Flux<ServerSentEvent<String>> head = Flux.defer(() -> Flux.just(
                 ev(seq, "response.created", Map.of("response", response(req, respId, model[0], created, "in_progress", null, List.of(), null))),
@@ -2250,6 +2479,9 @@ public class OpenAiResponsesController {
         Flux<ServerSentEvent<String>> body = chunks.concatMap(c -> {
             if (c.getModel() != null) {
                 model[0] = c.getModel();
+            }
+            if (c.getFinishReason() != null) {
+                finish[0] = c.getFinishReason().toLowerCase(Locale.ROOT);
             }
             List<ServerSentEvent<String>> out = new ArrayList<>();
             String r = c.getReasoningDelta();
@@ -2344,6 +2576,16 @@ public class OpenAiResponsesController {
                 }
                 int idx = nextIdx[0];
                 for (LlmToolCall t : calls) {
+                    if (isBuiltinShell(t.name(), custom)) {
+                        Map<String, Object> item = toolCallItem(t, "completed", custom);
+                        Map<String, Object> pending = new LinkedHashMap<>(item);
+                        pending.put("status", "in_progress");
+                        out.add(ev(seq, "response.output_item.added", Map.of("output_index", idx, "item", pending)));
+                        out.add(ev(seq, "response.output_item.done", Map.of("output_index", idx, "item", item)));
+                        done.put(idx, item);
+                        idx++;
+                        continue;
+                    }
                     if (custom.contains(t.name())) {
                         Map<String, Object> item = toolCallItem(t, "completed", custom);
                         Map<String, Object> pending = new LinkedHashMap<>(item);
@@ -2373,9 +2615,15 @@ public class OpenAiResponsesController {
                 }
                 List<Map<String, Object>> output = new ArrayList<>(prior);
                 output.addAll(done.values());
-                Map<String, Object> fin = response(req, respId, model[0], created, "completed", null, output, c.getUsage());
+                String cutReason = switch (finish[0] == null ? "" : finish[0]) {
+                    case "length", "max_tokens" -> "max_output_tokens";
+                    case "content_filter" -> "content_filter";
+                    default -> null;
+                };
+                Map<String, Object> fin = response(req, respId, model[0], created, cutReason == null ? "completed" : "incomplete",
+                        cutReason, output, c.getUsage());
                 saver.save(fin, answerOf(output));
-                out.add(ev(seq, "response.completed", Map.of("response", fin)));
+                out.add(finalEvent(seq, fin));
             }
             return Flux.fromIterable(out);
         });

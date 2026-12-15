@@ -97,8 +97,10 @@ class OpenAiResponsesControllerTest {
         var chat = OpenAiResponsesController.toChatBody(body, List.of());
         org.assertj.core.api.Assertions.assertThat(chat).containsEntry("parallel_tool_calls", false)
                 .containsEntry("service_tier", "flex");
-        // accepted on the bridge and ignored: cache and storage hints, stream options (include_obfuscation included)
+        // accepted on the bridge and ignored: cache and storage hints, stream options (include_obfuscation included),
+        // and the completion window of background_options
         var hints = new java.util.LinkedHashMap<String, Object>(body);
+        hints.put("background_options", Map.of("completion_window", "2h"));
         hints.put("prompt_cache_options", Map.of("retention", "24h"));
         hints.put("storage_routing", Map.of("region", "eu"));
         hints.put("stream_options", Map.of("include_obfuscation", false));
@@ -106,7 +108,9 @@ class OpenAiResponsesControllerTest {
                 .doesNotThrowAnyException();
         for (var bad : List.of(Map.<String, Object>of("include", List.of("file_search_call.results")),
                 Map.<String, Object>of("prompt", Map.of("id", "p")),
-                Map.<String, Object>of("context_management", List.of(Map.of("type", "compaction", "compact_threshold", 1000))))) {
+                Map.<String, Object>of("context_management", List.of(Map.of("type", "compaction", "compact_threshold", 1000))),
+                Map.<String, Object>of("access_programs", Map.of("programs", List.of("p"))),
+                Map.<String, Object>of("image", Map.of("input_fidelity", "high")))) {
             var b = new java.util.LinkedHashMap<String, Object>(body);
             b.putAll(bad);
             org.assertj.core.api.Assertions.assertThatThrownBy(() -> OpenAiResponsesController.toChatBody(b, List.of()))
@@ -254,6 +258,39 @@ class OpenAiResponsesControllerTest {
         List<String> types = com.jayway.jsonpath.JsonPath.read(last, "$.output[*].type");
         assertThat(types).containsExactly("file_search_call", "message");
         assertThat((String) com.jayway.jsonpath.JsonPath.read(last, "$.output[1].content[0].text")).isEqualTo("Paris");
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void streamedFileSearchSendsTheSearchEventsBeforeTheAnswerDeltas() throws Exception {
+        var f = RouterTestSupportAccess.scriptedToolThenStreamedText("a", OpenAiResponsesController.FILE_SEARCH_FN,
+                "{\"queries\":[\"capital france\"]}", "Paris", "!");
+        var rag = new com.llmate.rag.LlmRagService(f.registry());
+        rag.ingest("doc1", "Geo", "The capital of France is Paris.");
+        var c = new OpenAiResponsesController(f.gateway());
+        c.setRag(rag);
+        Map<String, Object> body = new com.fasterxml.jackson.databind.ObjectMapper().readValue(
+                "{\"model\":\"a/m\",\"input\":\"capital?\",\"stream\":true,"
+                        + "\"tools\":[{\"type\":\"file_search\",\"vector_store_ids\":[\"vs_1\"]}]}",
+                new com.fasterxml.jackson.core.type.TypeReference<Map<String, Object>>() { });
+        org.springframework.http.ResponseEntity<Object> re = c.responses(body, Map.of()).block();
+        List<org.springframework.http.codec.ServerSentEvent<String>> events =
+                ((Flux<org.springframework.http.codec.ServerSentEvent<String>>) re.getBody()).collectList().block();
+        List<String> names = events.stream().map(org.springframework.http.codec.ServerSentEvent::event).toList();
+        int searched = names.indexOf("response.file_search_call.completed");
+        assertThat(searched).isPositive();
+        assertThat(names.indexOf("response.output_text.delta")).isGreaterThan(searched);
+        assertThat(names.stream().filter("response.output_text.delta"::equals).count()).isEqualTo(2);
+        assertThat(names.get(names.size() - 1)).isEqualTo("response.completed");
+        String last = events.get(events.size() - 1).data();
+        assertThat(com.jayway.jsonpath.JsonPath.<List<String>>read(last, "$.response.output[*].type"))
+                .containsExactly("file_search_call", "message");
+        assertThat((String) com.jayway.jsonpath.JsonPath.read(last, "$.response.output[0].queries[0]")).isEqualTo("capital france");
+        assertThat((String) com.jayway.jsonpath.JsonPath.read(last, "$.response.output[1].content[0].text")).isEqualTo("Paris!");
+        assertThat((String) com.jayway.jsonpath.JsonPath.read(last, "$.response.output[1].content[0].annotations[0].type"))
+                .isEqualTo("file_citation");
+        assertThat((Integer) com.jayway.jsonpath.JsonPath.read(last, "$.response.output[1].content[0].annotations[0].index"))
+                .isEqualTo("Paris!".length());
     }
 
     @Test

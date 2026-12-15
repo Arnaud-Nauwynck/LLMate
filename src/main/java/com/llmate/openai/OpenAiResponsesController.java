@@ -148,7 +148,11 @@ public class OpenAiResponsesController {
                 return backgroundTool(body, inputs, respId, () -> fileSearch(body, chatBody, req, headers, respId,
                         backgroundSaver(respId, saver)));
             }
-            return Mono.fromCallable(() -> asStream(fileSearch(body, chatBody, req, headers, respId, saver), stream))
+            if (stream) {
+                return Mono.just(ResponseEntity.ok().contentType(MediaType.TEXT_EVENT_STREAM).<Object>body(
+                        fileSearchStream(body, chatBody, req, headers, respId, saver)));
+            }
+            return Mono.fromCallable(() -> fileSearch(body, chatBody, req, headers, respId, saver))
                     .subscribeOn(reactor.core.scheduler.Schedulers.boundedElastic());
         }
         if (Boolean.TRUE.equals(body.get("background"))) {
@@ -286,84 +290,191 @@ public class OpenAiResponsesController {
      * each call, call 2 without tools; output = {@code file_search_call} + message with {@code file_citation} annotations.
      * All {@code vector_store_ids} map to the one RAG store.
      */
-    @SuppressWarnings("unchecked")
     private ResponseEntity<Object> fileSearch(Map<String, Object> body, Map<String, Object> chatBody, LlmChatRequest req,
             Map<String, String> headers, String respId, Saver saver) {
         LlmChatResponse first = gateway.chat(req);
-        LlmMessage m1 = first.getChoices() == null || first.getChoices().isEmpty() ? null : first.getChoices().get(0).getMessage();
-        Integer cap = maxToolCalls(body);
-        List<LlmToolCall> fsCalls = m1 == null || !m1.hasToolCalls() ? List.of()
-                : m1.getToolCalls().stream().filter(c -> FILE_SEARCH_FN.equals(c.name())).toList();
-        if (cap != null && fsCalls.size() > cap) {
-            fsCalls = fsCalls.subList(0, cap); // max_tool_calls: the further calls are ignored
-        }
-        String fallbackQuery = body.get("input") instanceof String s ? s : "";
-        boolean withResults = body.get("include") instanceof List<?> inc && inc.contains("file_search_call.results");
+        List<LlmToolCall> fsCalls = fileSearchCalls(first, body);
         LlmChatResponse last = first;
         List<String> queries = new ArrayList<>();
         List<com.llmate.rag.LlmRagService.Hit> hits = new ArrayList<>();
         if (fsCalls.isEmpty()) {
-            if (cap == null || cap > 0) {
-                queries.add(fallbackQuery);
-            }
+            queries.addAll(fallbackQueries(body));
         } else {
-            Map<String, Object> chat2 = new LinkedHashMap<>(chatBody);
-            chat2.remove("tools");
-            chat2.remove("tool_choice");
-            List<Map<String, Object>> messages = new ArrayList<>((List<Map<String, Object>>) chatBody.get("messages"));
-            for (LlmToolCall c : fsCalls) {
-                List<String> qs = new ArrayList<>();
-                try {
-                    Map<String, Object> args = MAPPER.readValue(c.arguments() == null ? "{}" : c.arguments(), Map.class);
-                    if (args.get("queries") instanceof List<?> l) {
-                        l.forEach(q -> qs.add(String.valueOf(q)));
-                    } else if (args.get("queries") != null) {
-                        qs.add(String.valueOf(args.get("queries")));
-                    } else if (args.get("query") != null) {
-                        qs.add(String.valueOf(args.get("query")));
-                    }
-                } catch (Exception e) {
-                    // malformed arguments: fall back to the input text
-                }
-                if (qs.isEmpty()) {
-                    qs.add(fallbackQuery);
-                }
-                List<com.llmate.rag.LlmRagService.Hit> callHits = new ArrayList<>();
-                qs.forEach(q -> callHits.addAll(rag.search(q)));
-                queries.addAll(qs);
-                hits.addAll(callHits);
-                Map<String, Object> call = new LinkedHashMap<>();
-                call.put("type", "function_call");
-                call.put("call_id", c.id());
-                call.put("name", c.name());
-                call.put("arguments", c.arguments());
-                addItem(messages, call);
-                Map<String, Object> out = new LinkedHashMap<>();
-                out.put("type", "function_call_output");
-                out.put("call_id", c.id());
-                out.put("output", searchOutput(callHits));
-                addItem(messages, out);
-            }
-            chat2.put("messages", messages);
-            last = gateway.chat(OpenAiController.toChatRequest(chat2, headers));
+            FsSearch search = searchAll(fsCalls, chatBody, fallbackQuery(body));
+            queries.addAll(search.queries());
+            hits.addAll(search.hits());
+            last = gateway.chat(OpenAiController.toChatRequest(answerRequest(chatBody, search.messages()), headers));
         }
-        String text = last.getChoices() == null || last.getChoices().isEmpty() || last.getChoices().get(0).getMessage() == null
-                || last.getChoices().get(0).getMessage().getContent() == null ? ""
-                : last.getChoices().get(0).getMessage().getContent();
-        List<Map<String, Object>> annotations = new ArrayList<>();
-        Set<String> seen = new java.util.HashSet<>();
-        for (var h : hits) {
-            if (seen.add(h.chunk().documentId())) {
-                Map<String, Object> a = new LinkedHashMap<>();
-                a.put("type", "file_citation");
-                a.put("index", text.length());
-                a.put("file_id", h.chunk().documentId());
-                a.put("filename", h.chunk().title() == null ? "" : h.chunk().title());
-                annotations.add(a);
+        String text = answerText(last);
+        Map<String, Object> fs = fileSearchItem(newId("fs_"), queries, hits, withResults(body));
+        Map<String, Object> msg = messageItem(newId("msg_"), text, "completed");
+        ((Map<String, Object>) ((List<Object>) msg.get("content")).get(0)).put("annotations", fileCitations(hits, text.length()));
+        List<Map<String, Object>> output = List.of(fs, msg);
+        Map<String, Object> resp = response(body, respId, last.getModel(), seconds(last), "completed", null, output, last.getUsage());
+        saver.save(resp, answerOf(output));
+        return OpenAiController.withRateLimit(ResponseEntity.ok(), gateway, last.getServedBy())
+                .contentType(MediaType.APPLICATION_JSON).<Object>body(resp);
+    }
+
+    /**
+     * {@code stream} with {@code file_search}: the search events come as the search runs, then call 2 streams through
+     * {@link #sse} as the model sends its text. Call 1 is not streamed, as in the blocking loop.
+     */
+    private Flux<ServerSentEvent<String>> fileSearchStream(Map<String, Object> body, Map<String, Object> chatBody,
+            LlmChatRequest req, Map<String, String> headers, String respId, Saver saver) {
+        return Flux.create(sink -> reactor.core.scheduler.Schedulers.boundedElastic().schedule(() -> {
+            int[] seq = {0};
+            try {
+                streamFileSearch(sink, seq, body, chatBody, req, headers, respId, saver);
+            } catch (Exception e) {
+                LlmErrorCode code = e instanceof LlmException le ? le.getErrorCode() : LlmErrorCode.LLM_INTERNAL_ERROR;
+                sink.next(ev(seq, "error", fields("code", OpenAiErrors.codeOf(code), "message", String.valueOf(e.getMessage()),
+                        "param", null)));
+            } finally {
+                sink.complete();
             }
+        }), reactor.core.publisher.FluxSink.OverflowStrategy.BUFFER);
+    }
+
+    private void streamFileSearch(reactor.core.publisher.FluxSink<ServerSentEvent<String>> sink, int[] seq,
+            Map<String, Object> body, Map<String, Object> chatBody, LlmChatRequest req, Map<String, String> headers,
+            String respId, Saver saver) {
+        String requested = String.valueOf(body.get("model"));
+        long created = System.currentTimeMillis() / 1000;
+        Map<String, Object> started = response(body, respId, requested, created, "in_progress", null, List.of(), null);
+        sink.next(ev(seq, "response.created", Map.of("response", started)));
+        sink.next(ev(seq, "response.in_progress", Map.of("response", started)));
+        LlmChatResponse first = gateway.chat(req);
+        List<LlmToolCall> fsCalls = fileSearchCalls(first, body);
+        String fsId = newId("fs_");
+        Map<String, Object> pending = fileSearchItem(fsId, List.of(), List.of(), false);
+        pending.put("status", "in_progress");
+        sink.next(ev(seq, "response.output_item.added", fields("output_index", 0, "item", pending)));
+        sink.next(ev(seq, "response.file_search_call.in_progress", fields("item_id", fsId, "output_index", 0)));
+        sink.next(ev(seq, "response.file_search_call.searching", fields("item_id", fsId, "output_index", 0)));
+        List<String> queries = new ArrayList<>();
+        List<com.llmate.rag.LlmRagService.Hit> hits = new ArrayList<>();
+        Map<String, Object> answerChat = null;
+        if (fsCalls.isEmpty()) {
+            queries.addAll(fallbackQueries(body));
+        } else {
+            FsSearch search = searchAll(fsCalls, chatBody, fallbackQuery(body));
+            queries.addAll(search.queries());
+            hits.addAll(search.hits());
+            answerChat = answerRequest(chatBody, search.messages());
         }
+        Map<String, Object> fs = fileSearchItem(fsId, queries, hits, withResults(body));
+        sink.next(ev(seq, "response.file_search_call.completed", fields("item_id", fsId, "output_index", 0)));
+        sink.next(ev(seq, "response.output_item.done", fields("output_index", 0, "item", fs)));
+        if (answerChat == null) {
+            // no search ran (no file_search call, or max_tool_calls 0): the first round's text is the answer
+            Map<String, Object> msg = messageItem(newId("msg_"), answerText(first), "completed");
+            List<ServerSentEvent<String>> items = new ArrayList<>();
+            itemEvents(items, seq, msg, 1);
+            items.forEach(sink::next);
+            List<Map<String, Object>> output = List.of(fs, msg);
+            Map<String, Object> resp = response(body, respId, first.getModel(), seconds(first), "completed", null, output,
+                    first.getUsage());
+            saver.save(resp, answerOf(output));
+            sink.next(ev(seq, "response.completed", Map.of("response", resp)));
+            return;
+        }
+        Flux<LlmStreamChunk> chunks = gateway.chatStreamPlan(OpenAiController.toChatRequest(answerChat, headers)).flux();
+        for (ServerSentEvent<String> e : sse(chunks, body, requested, respId, saver, seq, 1, List.of(fs), false,
+                fileCitations(hits, 0)).toIterable()) {
+            sink.next(e);
+        }
+    }
+
+    /** The file_search function calls of the first round, up to max_tool_calls: the further ones are not searched. */
+    private List<LlmToolCall> fileSearchCalls(LlmChatResponse first, Map<String, Object> body) {
+        LlmMessage m1 = first.getChoices() == null || first.getChoices().isEmpty() ? null : first.getChoices().get(0).getMessage();
+        List<LlmToolCall> calls = m1 == null || !m1.hasToolCalls() ? List.of()
+                : m1.getToolCalls().stream().filter(c -> FILE_SEARCH_FN.equals(c.name())).toList();
+        Integer cap = maxToolCalls(body);
+        return cap != null && calls.size() > cap ? calls.subList(0, cap) : calls;
+    }
+
+    /** The queries of a file_search that made no call: the input text, unless max_tool_calls is 0 (then none). */
+    private List<String> fallbackQueries(Map<String, Object> body) {
+        Integer cap = maxToolCalls(body);
+        return cap == null || cap > 0 ? List.of(fallbackQuery(body)) : List.of();
+    }
+
+    private static String fallbackQuery(Map<String, Object> body) {
+        return body.get("input") instanceof String s ? s : "";
+    }
+
+    private static boolean withResults(Map<String, Object> body) {
+        return body.get("include") instanceof List<?> inc && inc.contains("file_search_call.results");
+    }
+
+    /** The text of a round's first choice, or empty. */
+    private static String answerText(LlmChatResponse r) {
+        return r.getChoices() == null || r.getChoices().isEmpty() || r.getChoices().get(0).getMessage() == null
+                || r.getChoices().get(0).getMessage().getContent() == null ? "" : r.getChoices().get(0).getMessage().getContent();
+    }
+
+    /** The searches of the calls, in order: each call's queries run on the RAG store and its hits go back as the call's output. */
+    @SuppressWarnings("unchecked")
+    private FsSearch searchAll(List<LlmToolCall> fsCalls, Map<String, Object> chatBody, String fallbackQuery) {
+        List<String> queries = new ArrayList<>();
+        List<com.llmate.rag.LlmRagService.Hit> hits = new ArrayList<>();
+        List<Map<String, Object>> messages = new ArrayList<>((List<Map<String, Object>>) chatBody.get("messages"));
+        for (LlmToolCall c : fsCalls) {
+            List<String> qs = new ArrayList<>();
+            try {
+                Map<String, Object> args = MAPPER.readValue(c.arguments() == null ? "{}" : c.arguments(), Map.class);
+                if (args.get("queries") instanceof List<?> l) {
+                    l.forEach(q -> qs.add(String.valueOf(q)));
+                } else if (args.get("queries") != null) {
+                    qs.add(String.valueOf(args.get("queries")));
+                } else if (args.get("query") != null) {
+                    qs.add(String.valueOf(args.get("query")));
+                }
+            } catch (Exception e) {
+                // malformed arguments: fall back to the input text
+            }
+            if (qs.isEmpty()) {
+                qs.add(fallbackQuery);
+            }
+            List<com.llmate.rag.LlmRagService.Hit> callHits = new ArrayList<>();
+            qs.forEach(q -> callHits.addAll(rag.search(q)));
+            queries.addAll(qs);
+            hits.addAll(callHits);
+            Map<String, Object> call = new LinkedHashMap<>();
+            call.put("type", "function_call");
+            call.put("call_id", c.id());
+            call.put("name", c.name());
+            call.put("arguments", c.arguments());
+            addItem(messages, call);
+            Map<String, Object> out = new LinkedHashMap<>();
+            out.put("type", "function_call_output");
+            out.put("call_id", c.id());
+            out.put("output", searchOutput(callHits));
+            addItem(messages, out);
+        }
+        return new FsSearch(queries, hits, messages);
+    }
+
+    /** Call 2 of file_search: the chat body without its tools, with the calls and their search outputs as messages. */
+    private static Map<String, Object> answerRequest(Map<String, Object> chatBody, List<Map<String, Object>> messages) {
+        Map<String, Object> chat2 = new LinkedHashMap<>(chatBody);
+        chat2.remove("tools");
+        chat2.remove("tool_choice");
+        chat2.put("messages", messages);
+        return chat2;
+    }
+
+    /** The searches of a file_search: the queries run, the hits found, and the messages of the answer request. */
+    private record FsSearch(List<String> queries, List<com.llmate.rag.LlmRagService.Hit> hits, List<Map<String, Object>> messages) {
+    }
+
+    /** The {@code file_search_call} item; {@code results} only when asked for. */
+    private static Map<String, Object> fileSearchItem(String id, List<String> queries,
+            List<com.llmate.rag.LlmRagService.Hit> hits, boolean withResults) {
         Map<String, Object> fs = new LinkedHashMap<>();
-        fs.put("id", newId("fs_"));
+        fs.put("id", id);
         fs.put("type", "file_search_call");
         fs.put("status", "completed");
         fs.put("queries", queries);
@@ -375,13 +486,24 @@ public class OpenAiResponsesController {
             r.put("text", h.chunk().content());
             return r;
         }).toList() : null);
-        Map<String, Object> msg = messageItem(newId("msg_"), text, "completed");
-        ((Map<String, Object>) ((List<Object>) msg.get("content")).get(0)).put("annotations", annotations);
-        List<Map<String, Object>> output = List.of(fs, msg);
-        Map<String, Object> resp = response(body, respId, last.getModel(), seconds(last), "completed", null, output, last.getUsage());
-        saver.save(resp, answerOf(output));
-        return OpenAiController.withRateLimit(ResponseEntity.ok(), gateway, last.getServedBy())
-                .contentType(MediaType.APPLICATION_JSON).<Object>body(resp);
+        return fs;
+    }
+
+    /** One {@code file_citation} per document of the hits, at {@code index} (the end of the answer text). */
+    private static List<Map<String, Object>> fileCitations(List<com.llmate.rag.LlmRagService.Hit> hits, int index) {
+        List<Map<String, Object>> annotations = new ArrayList<>();
+        Set<String> seen = new java.util.HashSet<>();
+        for (var h : hits) {
+            if (seen.add(h.chunk().documentId())) {
+                Map<String, Object> a = new LinkedHashMap<>();
+                a.put("type", "file_citation");
+                a.put("index", index);
+                a.put("file_id", h.chunk().documentId());
+                a.put("filename", h.chunk().title() == null ? "" : h.chunk().title());
+                annotations.add(a);
+            }
+        }
+        return annotations;
     }
 
     private record McpBinding(com.llmate.mcp.McpClient client, String tool, String label, boolean approval) {
@@ -622,7 +744,7 @@ public class OpenAiResponsesController {
             Map<String, Object>[] fin = new Map[1];
             Saver capture = (resp, answer) -> fin[0] = resp;
             boolean failed = false;
-            for (ServerSentEvent<String> e : sse(chunks, body, requested, respId, capture, seq, before, output, false).toIterable()) {
+            for (ServerSentEvent<String> e : sse(chunks, body, requested, respId, capture, seq, before, output, false, List.of()).toIterable()) {
                 if ("response.completed".equals(e.event())) {
                     continue;
                 }
@@ -1502,6 +1624,16 @@ public class OpenAiResponsesController {
             throw new OpenAiController.OpenAiBadRequest("'context_management' (server-side compaction) is not supported without a"
                     + " wire deployment", "context_management", "unsupported_parameter");
         }
+        if (b.get("access_programs") != null) {
+            // account access programs select the upstream's processing; the bridge cannot apply them
+            throw new OpenAiController.OpenAiBadRequest("'access_programs' is not supported without a wire deployment",
+                    "access_programs", "unsupported_parameter");
+        }
+        if (b.get("image") != null) {
+            // request-level image options change generated images; the bridge generates none
+            throw new OpenAiController.OpenAiBadRequest("'image' options are not supported without a wire deployment",
+                    "image", "unsupported_parameter");
+        }
         if (b.get("prompt") != null) {
             // only reached without a wire deployment: the forwarder sends templates raw when one exists
             throw new OpenAiController.OpenAiBadRequest("stored 'prompt' templates are not supported", "prompt", "unsupported_parameter");
@@ -1983,19 +2115,6 @@ public class OpenAiResponsesController {
 
     // ── streaming ────────────────────────────────────────────────────
 
-    /**
-     * Gateway-run tool loops (mcp, file_search) are blocking: with {@code stream} the finished response is replayed as typed events
-     * (LiteLLM streams the final model call live; here the events come once the loop is over).
-     */
-    @SuppressWarnings("unchecked")
-    private static ResponseEntity<Object> asStream(ResponseEntity<Object> done, boolean stream) {
-        if (!stream) {
-            return done;
-        }
-        Map<String, Object> resp = (Map<String, Object>) done.getBody();
-        return ResponseEntity.ok().headers(done.getHeaders()).contentType(MediaType.TEXT_EVENT_STREAM).<Object>body(replay(resp));
-    }
-
     static Flux<ServerSentEvent<String>> replay(Map<String, Object> resp) {
         return Flux.fromIterable(replayEvents(resp));
     }
@@ -2095,16 +2214,18 @@ public class OpenAiResponsesController {
      */
     static Flux<ServerSentEvent<String>> sse(Flux<LlmStreamChunk> chunks, Map<String, Object> req, String requestedModel,
             String respId, Saver saver) {
-        return sse(chunks, req, requestedModel, respId, saver, new int[] {0}, 0, List.of(), true);
+        return sse(chunks, req, requestedModel, respId, saver, new int[] {0}, 0, List.of(), true, List.of());
     }
 
     /**
      * As {@link #sse(Flux, Map, String, String, Saver)} for one model round of a longer answer: the sequence counter is shared
      * with the caller, output indices start at {@code firstIndex} after the {@code prior} output items, and the opening events
-     * are sent only when {@code withHead}. The completed output is {@code prior} followed by this round's items.
+     * are sent only when {@code withHead}. The completed output is {@code prior} followed by this round's items. The
+     * {@code citations} are annotations added when the text ends (their index is set to the text's end).
      */
     static Flux<ServerSentEvent<String>> sse(Flux<LlmStreamChunk> chunks, Map<String, Object> req, String requestedModel,
-            String respId, Saver saver, int[] seq, int firstIndex, List<Map<String, Object>> prior, boolean withHead) {
+            String respId, Saver saver, int[] seq, int firstIndex, List<Map<String, Object>> prior, boolean withHead,
+            List<Map<String, Object>> citations) {
         long created = System.currentTimeMillis() / 1000;
         String msgId = newId("msg_");
         String[] model = {requestedModel};
@@ -2189,6 +2310,20 @@ public class OpenAiResponsesController {
                 if (reasoningOpen[0]) {
                     done.put(reasoningIdx[0], closeReasoning(out, seq, reasoningId[0], reasoningIdx[0], reasoning.toString()));
                     reasoningOpen[0] = false;
+                }
+                for (Map<String, Object> cit : citations) {
+                    if (!started[0]) {
+                        started[0] = true;
+                        msgIdx[0] = nextIdx[0]++;
+                        out.add(ev(seq, "response.output_item.added", Map.of("output_index", msgIdx[0], "item", messageItem(msgId, "", "in_progress"))));
+                        out.add(ev(seq, "response.content_part.added", fields("item_id", msgId, "output_index", msgIdx[0], "content_index", 0,
+                                "part", textPart(""))));
+                    }
+                    Map<String, Object> a = new LinkedHashMap<>(cit);
+                    a.put("index", text.length());
+                    annots.add(a);
+                    out.add(ev(seq, "response.output_text.annotation.added", fields("item_id", msgId, "output_index", msgIdx[0],
+                            "content_index", 0, "annotation_index", annots.size() - 1, "annotation", a)));
                 }
                 if (started[0]) {
                     String full = text.toString();

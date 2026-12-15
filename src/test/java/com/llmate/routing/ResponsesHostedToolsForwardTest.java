@@ -98,7 +98,7 @@ class ResponsesHostedToolsForwardTest {
                 {"model":"g","input":"plot sin(x)","tools":[{"type":"code_interpreter","container":{"type":"auto"}}],
                  "context_management":[{"type":"compaction","compact_threshold":1000}],
                  "prompt_cache_options":{"retention":"24h"},"storage_routing":{"region":"eu"},
-                 "stream_options":{"include_obfuscation":false}}"""))
+                 "stream_options":{"include_obfuscation":false},"background_options":{"completion_window":"2h"}}"""))
                 .andReturn();
         m.perform(asyncDispatch(started)).andExpect(status().isOk());
         String sent = new String(w.calls.get(0).body(), StandardCharsets.UTF_8);
@@ -106,6 +106,7 @@ class ResponsesHostedToolsForwardTest {
         assertThat((String) com.jayway.jsonpath.JsonPath.read(sent, "$.prompt_cache_options.retention")).isEqualTo("24h");
         assertThat((String) com.jayway.jsonpath.JsonPath.read(sent, "$.storage_routing.region")).isEqualTo("eu");
         assertThat((Boolean) com.jayway.jsonpath.JsonPath.read(sent, "$.stream_options.include_obfuscation")).isFalse();
+        assertThat((String) com.jayway.jsonpath.JsonPath.read(sent, "$.background_options.completion_window")).isEqualTo("2h");
     }
 
     @Test

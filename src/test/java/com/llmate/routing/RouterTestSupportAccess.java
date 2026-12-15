@@ -93,6 +93,16 @@ public final class RouterTestSupportAccess {
         return of(a);
     }
 
+    /** A blocking first round asks for the tool call {@code name(arguments)}; the answer then streams the deltas. */
+    public static Fixture scriptedToolThenStreamedText(String id, String name, String arguments, String... deltas) {
+        var call = new com.llmate.model.LlmToolCall("call_1", name, arguments);
+        var a = new RouterTestSupport.FakeAdapter(id).then(() -> new com.llmate.model.LlmChatResponse("id", id, "m",
+                List.of(new com.llmate.model.LlmChoice(0, new com.llmate.model.LlmMessage(com.llmate.model.MessageRole.ASSISTANT,
+                        "", List.of(call), null, null), "tool_calls")), com.llmate.model.LlmUsage.of(1, 1), java.time.Instant.now()))
+                .thenStream(() -> RouterTestSupport.tokens(id, deltas));
+        return of(a);
+    }
+
     /** As {@link #streamingToolThenText}, with {@code gapMillis} between the answer deltas. */
     public static Fixture streamingToolThenDeltas(String id, String name, String arguments, long gapMillis, String... deltas) {
         var call = new com.llmate.model.LlmToolCall("call_1", name, arguments);

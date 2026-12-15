@@ -290,6 +290,8 @@ public class OpenAiProviderAdapter implements LlmProviderAdapter {
                           : com.llmate.provider.OpenAiChatSupport.toolCalls(chunk.getResult().getOutput()))
                             .reasoningDelta(chunk.getResult() == null ? null
                                     : com.llmate.provider.OpenAiChatSupport.reasoningText(chunk.getResult().getOutput()))
+                            .annotations(chunk.getResult() == null ? null
+                                    : com.llmate.provider.OpenAiChatSupport.annotations(chunk.getResult().getOutput()))
                             .build();
                 })
                 .onErrorMap(ex -> mapException(providerId(), ex));

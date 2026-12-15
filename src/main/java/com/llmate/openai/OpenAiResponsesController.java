@@ -693,7 +693,7 @@ public class OpenAiResponsesController {
 
     /** Stored item types {@link #addItem} turns into chat messages. */
     private static final Set<String> REPLAYED_TYPES = Set.of("message", "function_call", "custom_tool_call",
-            "function_call_output", "custom_tool_call_output");
+            "function_call_output", "custom_tool_call_output", "compaction");
 
     /** Appends the request's input items and the answer's output items to a conversation (forwarded calls). */
     private void appendItems(String convId, List<Map<String, Object>> inputs, List<Map<String, Object>> output) {
@@ -820,6 +820,7 @@ public class OpenAiResponsesController {
                         case "function_call" -> "fc_";
                         case "custom_tool_call" -> "ctc_";
                         case "custom_tool_call_output" -> "ctco_";
+                        case "compaction" -> "cmp_";
                         default -> "fco_";
                     }));
                 }
@@ -897,6 +898,11 @@ public class OpenAiResponsesController {
             if (b.get(k) != null) {
                 c.put(k, b.get(k));
             }
+        }
+        if (b.get("context_management") != null) {
+            // server-side compaction is not run by the bridge; a wire deployment gets the field raw (the forwarder)
+            throw new OpenAiController.OpenAiBadRequest("'context_management' (server-side compaction) is not supported without a"
+                    + " wire deployment", "context_management", "unsupported_parameter");
         }
         if (b.get("prompt") != null) {
             // only reached without a wire deployment: the forwarder sends templates raw when one exists
@@ -1066,6 +1072,13 @@ public class OpenAiResponsesController {
             }
             case "item_reference" -> {
                 // referenced items carry nothing a chat provider can use
+            }
+            case "compaction" -> {
+                // as LiteLLM: the compacted context reaches the chat model as a summary message (the encrypted_content
+                // is the summary text on the chat side); an empty item carries nothing and is dropped
+                if (item.get("encrypted_content") instanceof String summary && !summary.isEmpty()) {
+                    messages.add(msg("user", summary));
+                }
             }
             default -> throw new OpenAiController.OpenAiBadRequest("input item type '" + type + "' is not supported",
                     "input", "unsupported_parameter");
@@ -1486,6 +1499,7 @@ public class OpenAiResponsesController {
         boolean[] started = {false};
         int[] msgIdx = {-1};
         int[] nextIdx = {0};
+        List<Map<String, Object>> annots = new ArrayList<>();
         // completed items by output_index (reasoning and message may be interleaved, so the order is kept explicitly)
         java.util.TreeMap<Integer, Map<String, Object>> done = new java.util.TreeMap<>();
         Set<String> custom = customToolNames(req);
@@ -1531,6 +1545,25 @@ public class OpenAiResponsesController {
                 text.append(d);
                 out.add(ev(seq, "response.output_text.delta", fields("item_id", msgId, "output_index", msgIdx[0], "content_index", 0, "delta", d)));
             }
+            if (c.getAnnotations() != null && !c.getAnnotations().isEmpty()) {
+                List<Map<String, Object>> converted = outputAnnotations(c.getAnnotations());
+                if (!converted.isEmpty() && reasoningOpen[0]) {
+                    done.put(reasoningIdx[0], closeReasoning(out, seq, reasoningId[0], reasoningIdx[0], reasoning.toString()));
+                    reasoningOpen[0] = false;
+                }
+                for (Map<String, Object> a : converted) {
+                    if (!started[0]) {
+                        started[0] = true;
+                        msgIdx[0] = nextIdx[0]++;
+                        out.add(ev(seq, "response.output_item.added", Map.of("output_index", msgIdx[0], "item", messageItem(msgId, "", "in_progress"))));
+                        out.add(ev(seq, "response.content_part.added", fields("item_id", msgId, "output_index", msgIdx[0], "content_index", 0,
+                                "part", textPart(""))));
+                    }
+                    annots.add(a);
+                    out.add(ev(seq, "response.output_text.annotation.added", fields("item_id", msgId, "output_index", msgIdx[0],
+                            "content_index", 0, "annotation_index", annots.size() - 1, "annotation", a)));
+                }
+            }
             if (c.getToolCalls() != null) {
                 calls.addAll(c.getToolCalls());
             }
@@ -1541,9 +1574,18 @@ public class OpenAiResponsesController {
                 }
                 if (started[0]) {
                     String full = text.toString();
+                    Map<String, Object> part = textPart(full);
+                    if (!annots.isEmpty()) {
+                        part.put("annotations", annots);
+                    }
                     out.add(ev(seq, "response.output_text.done", fields("item_id", msgId, "output_index", msgIdx[0], "content_index", 0, "text", full)));
-                    out.add(ev(seq, "response.content_part.done", fields("item_id", msgId, "output_index", msgIdx[0], "content_index", 0, "part", textPart(full))));
+                    out.add(ev(seq, "response.content_part.done", fields("item_id", msgId, "output_index", msgIdx[0], "content_index", 0, "part", part)));
                     Map<String, Object> item = messageItem(msgId, full, "completed");
+                    if (!annots.isEmpty()) {
+                        @SuppressWarnings("unchecked")
+                        Map<String, Object> first = (Map<String, Object>) ((List<Object>) item.get("content")).get(0);
+                        first.put("annotations", annots);
+                    }
                     out.add(ev(seq, "response.output_item.done", Map.of("output_index", msgIdx[0], "item", item)));
                     done.put(msgIdx[0], item);
                 }

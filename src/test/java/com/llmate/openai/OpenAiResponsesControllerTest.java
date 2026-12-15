@@ -97,8 +97,16 @@ class OpenAiResponsesControllerTest {
         var chat = OpenAiResponsesController.toChatBody(body, List.of());
         org.assertj.core.api.Assertions.assertThat(chat).containsEntry("parallel_tool_calls", false)
                 .containsEntry("service_tier", "flex");
+        // accepted on the bridge and ignored: cache and storage hints, stream options (include_obfuscation included)
+        var hints = new java.util.LinkedHashMap<String, Object>(body);
+        hints.put("prompt_cache_options", Map.of("retention", "24h"));
+        hints.put("storage_routing", Map.of("region", "eu"));
+        hints.put("stream_options", Map.of("include_obfuscation", false));
+        org.assertj.core.api.Assertions.assertThatCode(() -> OpenAiResponsesController.toChatBody(hints, List.of()))
+                .doesNotThrowAnyException();
         for (var bad : List.of(Map.<String, Object>of("include", List.of("file_search_call.results")),
-                Map.<String, Object>of("prompt", Map.of("id", "p")))) {
+                Map.<String, Object>of("prompt", Map.of("id", "p")),
+                Map.<String, Object>of("context_management", List.of(Map.of("type", "compaction", "compact_threshold", 1000))))) {
             var b = new java.util.LinkedHashMap<String, Object>(body);
             b.putAll(bad);
             org.assertj.core.api.Assertions.assertThatThrownBy(() -> OpenAiResponsesController.toChatBody(b, List.of()))

@@ -91,6 +91,24 @@ class ResponsesHostedToolsForwardTest {
     }
 
     @Test
+    void newCreateFieldsReachTheWireDeploymentRawAndTheBridgeAcceptsTheHarmlessOnes() throws Exception {
+        Wire w = new Wire(Set.of(LlmCapability.PASSTHROUGH, LlmCapability.CHAT));
+        MockMvc m = mvc(w);
+        var started = m.perform(post("/v1/responses").contentType(MediaType.APPLICATION_JSON).content("""
+                {"model":"g","input":"plot sin(x)","tools":[{"type":"code_interpreter","container":{"type":"auto"}}],
+                 "context_management":[{"type":"compaction","compact_threshold":1000}],
+                 "prompt_cache_options":{"retention":"24h"},"storage_routing":{"region":"eu"},
+                 "stream_options":{"include_obfuscation":false}}"""))
+                .andReturn();
+        m.perform(asyncDispatch(started)).andExpect(status().isOk());
+        String sent = new String(w.calls.get(0).body(), StandardCharsets.UTF_8);
+        assertThat((Integer) com.jayway.jsonpath.JsonPath.read(sent, "$.context_management[0].compact_threshold")).isEqualTo(1000);
+        assertThat((String) com.jayway.jsonpath.JsonPath.read(sent, "$.prompt_cache_options.retention")).isEqualTo("24h");
+        assertThat((String) com.jayway.jsonpath.JsonPath.read(sent, "$.storage_routing.region")).isEqualTo("eu");
+        assertThat((Boolean) com.jayway.jsonpath.JsonPath.read(sent, "$.stream_options.include_obfuscation")).isFalse();
+    }
+
+    @Test
     void codeInterpreterIsForwardedAndItsIdReadBackUpstream() throws Exception {
         Wire w = new Wire(Set.of(LlmCapability.PASSTHROUGH, LlmCapability.CHAT));
         MockMvc m = mvc(w);

@@ -260,7 +260,20 @@ public final class OpenAiWireMapper {
                 .toolCalls(toolCalls(list(delta.get("tool_calls"))))
                 .reasoningDelta(delta.get("reasoning_content") instanceof String rc && !rc.isEmpty() ? rc : null)
                 .audioDelta(delta.get("audio") instanceof Map<?, ?> a && !a.isEmpty() ? map(a) : null)
+                .annotations(annotationsOf(delta.get("annotations")))
                 .build();
+    }
+
+    /** Non-empty {@code annotations} of a message or delta as maps; null when none. */
+    static List<Map<String, Object>> annotationsOf(Object v) {
+        List<Map<String, Object>> out = new ArrayList<>();
+        for (Object a : list(v)) {
+            Map<String, Object> m = map(a);
+            if (!m.isEmpty()) {
+                out.add(m);
+            }
+        }
+        return out.isEmpty() ? null : out;
     }
 
     // ── embeddings ───────────────────────────────────────────────────

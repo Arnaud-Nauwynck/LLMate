@@ -72,6 +72,8 @@ spring.ai.ollama.embedding.options.model=nomic-embed-text
 llmate.providers.mistral.enabled=false
 
 spring.ai.mistralai.api-key=${MISTRAL_API_KEY:mistral-PLACEHOLDER}
+# base URL (default https://api.mistral.ai) and key also serve /v1/moderations on this provider (mistral-moderation-latest by default)
+#spring.ai.mistralai.base-url=https://api.mistral.ai
 spring.ai.mistralai.chat.options.model=mistral-large-latest
 spring.ai.mistralai.chat.options.temperature=0.7
 

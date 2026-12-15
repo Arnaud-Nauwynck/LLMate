@@ -63,6 +63,12 @@ public class OpenAiResponsesController {
         }
         boolean upstreamPrevious = body.get("previous_response_id") instanceof String prev && store.load(prev).isEmpty()
                 && forwarder != null && forwardedId(prev);
+        Map<String, Object> moderation = OpenAiController.moderationParam(body);
+        if (moderation != null && (hosted.isPresent() || upstreamPrevious || Boolean.TRUE.equals(body.get("stream"))
+                || Boolean.TRUE.equals(body.get("background")) || hasMcp(body) || hasFileSearch(body))) {
+            throw new OpenAiController.OpenAiBadRequest("'moderation' is supported on non-streamed, non-background responses"
+                    + " without tools or previous_response_id", "moderation", "unsupported_parameter");
+        }
         if (hosted.isPresent() || upstreamPrevious) {
             String tool = hosted.orElse("previous_response_id");
             String convId = conversationId(body);
@@ -159,12 +165,21 @@ public class OpenAiResponsesController {
         }
         if (!stream) {
             return Mono.fromCallable(() -> {
+                // the input is moderated before the model runs: block mode refuses a flagged input without a call
+                Map<String, Object> inputMod = moderation == null ? null : moderationSide(moderation, "input", inputModeration(moderation, req));
                 LlmChatResponse r = chatFitting(req, truncate);
                 boolean cut = r.getChoices() != null && !r.getChoices().isEmpty() && r.getChoices().get(0).getFinishReason() != null
                         && Set.of("length", "max_tokens").contains(r.getChoices().get(0).getFinishReason().toLowerCase(Locale.ROOT));
                 List<Map<String, Object>> output = outputOf(r, customToolNames(body));
                 Map<String, Object> resp = response(body, respId, r.getModel(), seconds(r),
                         cut ? "incomplete" : "completed", cut ? "max_output_tokens" : null, output, r.getUsage());
+                if (moderation != null) {
+                    Map<String, Object> outMod = moderationSide(moderation, "output", textModeration(moderation, outputText(output)));
+                    var both = new LinkedHashMap<String, Object>();
+                    both.put("input", inputMod);
+                    both.put("output", outMod);
+                    resp.put("moderation", both);
+                }
                 saver.save(resp, answerOf(output));
                 return OpenAiController.withRateLimit(ResponseEntity.ok(), gateway, r.getServedBy())
                         .contentType(MediaType.APPLICATION_JSON).<Object>body(resp);
@@ -174,6 +189,96 @@ public class OpenAiResponsesController {
                 .contentType(MediaType.TEXT_EVENT_STREAM)
                 .header("x-llmate-primary", plan.primary())
                 .<Object>body(sse(plan.flux(), body, req.getModel(), respId, saver)));
+    }
+
+    /**
+     * One side of the response's {@code moderation} ({@code input} or {@code output}): the {@code moderation_result} of
+     * {@code q}, or the moderation error body; null when there is nothing to moderate ({@code q} null). In {@code block}
+     * mode a flagged side is refused (400 {@code moderation_blocked}).
+     */
+    private Map<String, Object> moderationSide(Map<String, Object> param, String side, LlmModerationRequest q) {
+        if (q == null) {
+            return null;
+        }
+        String model = (String) param.get("model");
+        Map<String, Object> answer = OpenAiController.moderationResults(model, List.of(q),
+                x -> gateway.moderateWithMeta(x).value());
+        if ("error".equals(answer.get("type"))) {
+            return answer;
+        }
+        @SuppressWarnings("unchecked")
+        Map<String, Object> result = (Map<String, Object>) ((List<?>) answer.get("results")).get(0);
+        if (Boolean.TRUE.equals(result.get("flagged")) && "block".equals(policyMode(param, side))) {
+            throw new OpenAiController.OpenAiBadRequest("the " + side + " was flagged by moderation", "moderation",
+                    "moderation_blocked");
+        }
+        return result;
+    }
+
+    /** The policy mode of a side ({@code score} or {@code block}); {@code score} when the policy does not name it. */
+    private static String policyMode(Map<String, Object> param, String side) {
+        if (param.get("policy") instanceof Map<?, ?> p && p.get(side) instanceof Map<?, ?> s && s.get("mode") instanceof String m) {
+            return m;
+        }
+        return "score";
+    }
+
+    /** A text moderation request, or null for blank text (nothing to moderate). */
+    private static LlmModerationRequest textModeration(Map<String, Object> param, String text) {
+        return text.isBlank() ? null : new LlmModerationRequest(null, (String) param.get("model"), text);
+    }
+
+    /**
+     * The input side's moderation request (LLMate_work-n9f.1): with a multimodal moderation model and input images, one
+     * request with the messages' text and every {@code input_image} as {@code image_url} parts, as on chat; otherwise the
+     * text alone. Null when there is neither text nor a moderated image.
+     */
+    static LlmModerationRequest inputModeration(Map<String, Object> param, LlmChatRequest req) {
+        String model = (String) param.get("model");
+        String text = inputText(req);
+        if (OpenAiController.acceptsImages(model)) {
+            List<Map<String, Object>> images = new ArrayList<>();
+            for (LlmMessage m : req.getMessages()) {
+                if (m.hasImages()) {
+                    images.addAll(OpenAiController.moderationParts(m, false));
+                }
+            }
+            if (!images.isEmpty()) {
+                List<Map<String, Object>> parts = new ArrayList<>();
+                if (!text.isBlank()) {
+                    parts.add(Map.of("type", "text", "text", text));
+                }
+                parts.addAll(images);
+                return new LlmModerationRequest(null, model, null, parts);
+            }
+        }
+        return textModeration(param, text);
+    }
+
+    /** The text of the request's messages, for the input side of the moderation. */
+    private static String inputText(LlmChatRequest req) {
+        StringBuilder sb = new StringBuilder();
+        for (LlmMessage m : req.getMessages()) {
+            if (m.getContent() != null && !m.getContent().isBlank()) {
+                sb.append(m.getContent()).append('\n');
+            }
+        }
+        return sb.toString();
+    }
+
+    /** The text of the output's message parts ({@code output_text}), for the output side of the moderation. */
+    private static String outputText(List<Map<String, Object>> output) {
+        StringBuilder sb = new StringBuilder();
+        for (Map<String, Object> item : output) {
+            if ("message".equals(item.get("type")) && item.get("content") instanceof List<?> parts) {
+                for (Object part : parts) {
+                    if (part instanceof Map<?, ?> m && "output_text".equals(m.get("type")) && m.get("text") instanceof String t) {
+                        sb.append(t);
+                    }
+                }
+            }
+        }
+        return sb.toString();
     }
 
     /**

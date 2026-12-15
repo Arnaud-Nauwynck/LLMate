@@ -59,6 +59,18 @@ public class MistralProviderAdapter implements LlmProviderAdapter {
   /** Model of the deployment, used by moderation when the request carries none. */
   private String deploymentModel;
 
+  /** Moderation default on the global adapter, when the request carries no model. */
+  static final String DEFAULT_MODERATION_MODEL = "mistral-moderation-latest";
+
+  /**
+   * Base URL (without {@code /v1}) and key of the moderation call: the deployment's, or Spring AI's Mistral settings on
+   * the global adapter (LLMate_work-n9f.2). Null base URL: moderation unsupported. Kept apart from the probe fields, so
+   * the global adapter is still not probed.
+   */
+  private final String moderationBaseUrl;
+
+  private final String moderationKey;
+
   /** One deployment of a model group: own key / base URL (chat and streaming only). */
   public MistralProviderAdapter(com.llmate.routing.Deployment d) {
     this(d, null);
@@ -70,6 +82,8 @@ public class MistralProviderAdapter implements LlmProviderAdapter {
     this.probeBaseUrl = d.baseUrl();
     this.probeKey = d.apiKey();
     this.deploymentModel = d.model();
+    this.moderationBaseUrl = d.baseUrl();
+    this.moderationKey = d.apiKey();
     var ab = org.springframework.ai.mistralai.api.MistralAiApi.builder().baseUrl(d.baseUrl()).apiKey(d.apiKey());
     if (httpTimeout != null) {
       ab.restClientBuilder(com.llmate.provider.HttpTimeouts.restClient(httpTimeout))
@@ -109,13 +123,23 @@ public class MistralProviderAdapter implements LlmProviderAdapter {
     }
   }
 
+  /** Global adapter without moderation (no base URL). */
+  public MistralProviderAdapter(MistralAiChatModel chatModel) {
+    this(chatModel, null, null);
+  }
+
+  /** Global adapter: Spring AI's chat model; moderation over Spring AI's Mistral base URL and key. */
   @org.springframework.beans.factory.annotation.Autowired
   public MistralProviderAdapter(
-      MistralAiChatModel chatModel) {
+      MistralAiChatModel chatModel,
+      @org.springframework.beans.factory.annotation.Value("${spring.ai.mistralai.base-url:https://api.mistral.ai}") String baseUrl,
+      @org.springframework.beans.factory.annotation.Value("${spring.ai.mistralai.api-key:}") String apiKey) {
     this.id = "mistral";
     this.probeBaseUrl = null; // the global adapter is not probed
     this.probeKey = null;
     this.chatModel = chatModel;
+    this.moderationBaseUrl = baseUrl == null || baseUrl.isBlank() ? null : baseUrl;
+    this.moderationKey = apiKey;
     log.info("LLMate >> Mistral AI provider ready");
   }
 
@@ -236,21 +260,26 @@ public class MistralProviderAdapter implements LlmProviderAdapter {
         usage, Instant.now());
   }
 
-  /** Mistral moderation: {@code POST {base-url}/v1/moderations} ({@code {model, input}} -> {@code results[].categories/category_scores}). Deployments only. */
+  /**
+   * Mistral moderation: {@code POST {base-url}/v1/moderations} ({@code {model, input}} ->
+   * {@code results[].categories/category_scores}), on a deployment or on the global adapter (Spring AI's base URL and
+   * key). Without a model in the request: the deployment's, else {@value #DEFAULT_MODERATION_MODEL}.
+   */
   @Override
   public LlmModerationResponse moderate(LlmModerationRequest request) {
-    if (probeBaseUrl == null) {
-      throw new UnsupportedOperationException("Mistral content moderation needs a model-list deployment");
+    if (moderationBaseUrl == null) {
+      throw new UnsupportedOperationException("Mistral content moderation needs a base URL (spring.ai.mistralai.base-url or a model-list deployment)");
     }
     if (request.getInputParts() != null) {
       throw new UnsupportedOperationException("Mistral moderation does not take image input");
     }
     try {
       var json = new com.fasterxml.jackson.databind.ObjectMapper();
-      String model = request.getModel() != null ? request.getModel() : deploymentModel;
-      String base = probeBaseUrl.endsWith("/") ? probeBaseUrl.substring(0, probeBaseUrl.length() - 1) : probeBaseUrl;
+      String model = request.getModel() != null ? request.getModel()
+          : deploymentModel != null ? deploymentModel : DEFAULT_MODERATION_MODEL;
+      String base = moderationBaseUrl.endsWith("/") ? moderationBaseUrl.substring(0, moderationBaseUrl.length() - 1) : moderationBaseUrl;
       var http = java.net.http.HttpRequest.newBuilder(java.net.URI.create(base + "/v1/moderations"))
-          .header("Content-Type", "application/json").header("Authorization", "Bearer " + probeKey)
+          .header("Content-Type", "application/json").header("Authorization", "Bearer " + moderationKey)
           .POST(java.net.http.HttpRequest.BodyPublishers.ofString(
               json.writeValueAsString(java.util.Map.of("model", model, "input", java.util.List.of(request.getInput())))))
           .build();

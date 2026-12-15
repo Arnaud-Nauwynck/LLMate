@@ -387,7 +387,20 @@ public class OpenAiController {
         if (!(mm.get("model") instanceof String model) || model.isBlank()) {
             throw new OpenAiBadRequest("'moderation.model' is a required property", "moderation.model", "missing_required_parameter");
         }
-        return Map.of("model", model);
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("model", model);
+        // Responses: policy.input / policy.output modes (score | block); the chat path ignores them
+        if (mm.get("policy") instanceof Map<?, ?> policy) {
+            for (String side : List.of("input", "output")) {
+                if (policy.get(side) instanceof Map<?, ?> s && s.get("mode") != null
+                        && !Set.of("score", "block").contains(String.valueOf(s.get("mode")))) {
+                    throw new OpenAiBadRequest("'moderation.policy." + side + ".mode' must be score or block",
+                            "moderation.policy." + side + ".mode", "invalid_value");
+                }
+            }
+            out.put("policy", policy);
+        }
+        return out;
     }
 
     private LlmModerationResponse moderate(LlmModerationRequest request) {
@@ -446,9 +459,12 @@ public class OpenAiController {
         return chatModeration(param, inputModerations(param, req), outputText.isEmpty() ? List.of() : List.of(outputText), moderate);
     }
 
-    /** Moderation models that take image input (multimodal moderation); the others moderate the text parts only. */
+    /**
+     * Moderation models that take image input (multimodal moderation); the others moderate the text parts only. A
+     * {@code provider/} prefix ({@code openai/omni-moderation-latest}) is ignored.
+     */
     static boolean acceptsImages(String model) {
-        return model != null && model.startsWith("omni-moderation");
+        return model != null && model.substring(model.lastIndexOf('/') + 1).startsWith("omni-moderation");
     }
 
     /** The OpenAI content parts ({@code text}, {@code image_url}) of a message, for a multimodal moderation input. */
@@ -470,7 +486,7 @@ public class OpenAiController {
     }
 
     /** One {@code moderation_results} (or {@code error} when the moderation call fails) for a list of moderation requests. */
-    private static Map<String, Object> moderationResults(String model, List<LlmModerationRequest> inputs,
+    static Map<String, Object> moderationResults(String model, List<LlmModerationRequest> inputs,
             java.util.function.Function<LlmModerationRequest, LlmModerationResponse> moderate) {
         List<Map<String, Object>> results = new ArrayList<>();
         String servedModel = model;

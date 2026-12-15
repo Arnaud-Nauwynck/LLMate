@@ -407,6 +407,11 @@ public class OpenAiProviderAdapter implements LlmProviderAdapter {
                 throw mapException(providerId(), ex);
             }
         }
+        if (request.getOptions() != null && request.getOptions().get("moderation") != null) {
+            // the Spring AI image options have no moderation level: refused rather than dropped (the raw call sends it)
+            throw new com.llmate.exception.LlmException(com.llmate.exception.LlmErrorCode.LLM_BAD_REQUEST,
+                    "'moderation' on image generation needs an OpenAI base URL on the openai provider");
+        }
         try {
             var options = imageOptions(request, "dall-e-3");
 

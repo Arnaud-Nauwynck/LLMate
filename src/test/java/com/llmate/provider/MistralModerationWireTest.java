@@ -47,4 +47,46 @@ class MistralModerationWireTest {
             srv.stop(0);
         }
     }
+
+    @Test
+    void globalAdapterModeratesWithSpringAiBaseUrlKeyAndTheDefaultModel() throws Exception {
+        AtomicReference<String> body = new AtomicReference<>();
+        AtomicReference<String> path = new AtomicReference<>();
+        AtomicReference<String> auth = new AtomicReference<>();
+        HttpServer srv = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        srv.createContext("/", ex -> {
+            body.set(new String(ex.getRequestBody().readAllBytes(), StandardCharsets.UTF_8));
+            path.set(ex.getRequestURI().getPath());
+            auth.set(ex.getRequestHeaders().getFirst("Authorization"));
+            byte[] out = ("{\"id\":\"x\",\"model\":\"mistral-moderation-latest\",\"results\":[{\"categories\":"
+                    + "{\"violence_and_threats\":false},\"category_scores\":{\"violence_and_threats\":0.02}}]}")
+                    .getBytes(StandardCharsets.UTF_8);
+            ex.getResponseHeaders().add("Content-Type", "application/json");
+            ex.sendResponseHeaders(200, out.length);
+            ex.getResponseBody().write(out);
+            ex.close();
+        });
+        srv.start();
+        try {
+            // the Spring-configured adapter (LLMate_work-n9f.2): no deployment, base URL and key from spring.ai.mistralai.*
+            var adapter = new MistralProviderAdapter(null, "http://127.0.0.1:" + srv.getAddress().getPort() + "/", "spring-key");
+            var r = adapter.moderate(new LlmModerationRequest(null, null, "hello"));
+            assertThat(path.get()).isEqualTo("/v1/moderations");
+            assertThat(auth.get()).isEqualTo("Bearer spring-key");
+            assertThat(body.get()).contains("\"model\":\"mistral-moderation-latest\"").contains("\"hello\"");
+            assertThat(r.getProvider()).isEqualTo("mistral");
+            assertThat(r.isFlagged()).isFalse();
+            assertThat(r.getScores()).containsEntry("violence_and_threats", 0.02);
+            assertThat(adapter.isAvailable()).as("the global adapter is still not probed").isTrue();
+        } finally {
+            srv.stop(0);
+        }
+    }
+
+    @Test
+    void globalAdapterWithoutABaseUrlStillRefusesModeration() {
+        var adapter = new MistralProviderAdapter((org.springframework.ai.mistralai.MistralAiChatModel) null);
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> adapter.moderate(new LlmModerationRequest(null, null, "hello")))
+                .isInstanceOf(UnsupportedOperationException.class);
+    }
 }

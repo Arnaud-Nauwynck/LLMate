@@ -30,7 +30,11 @@ class StoredChatCompletionsTest {
     static final class ChatAdapter implements LlmProviderAdapter {
         final AtomicInteger n = new AtomicInteger();
         @Override public String providerId() { return "a"; }
-        @Override public Set<LlmCapability> capabilities() { return Set.of(LlmCapability.CHAT); }
+        @Override public Set<LlmCapability> capabilities() { return Set.of(LlmCapability.CHAT, LlmCapability.STREAMING); }
+        @Override public reactor.core.publisher.Flux<LlmStreamChunk> chatStream(LlmChatRequest r) {
+            return reactor.core.publisher.Flux.just(LlmStreamChunk.token("s1", "a", r.getModel(), "h"),
+                    LlmStreamChunk.token("s1", "a", r.getModel(), "i"), LlmStreamChunk.done("s1", "a", r.getModel(), null));
+        }
         @Override public LlmChatResponse chat(LlmChatRequest r) {
             return LlmChatResponse.builder().id("c" + n.incrementAndGet()).provider("a").model(r.getModel())
                     .choices(List.of(LlmChoice.builder().index(0).message(LlmMessage.assistant("hi")).finishReason("stop").build()))
@@ -83,5 +87,33 @@ class StoredChatCompletionsTest {
                 .andExpect(jsonPath("$.object").value("chat.completion.deleted"));
         m.perform(get("/v1/chat/completions/" + id)).andExpect(status().isNotFound());
         m.perform(get("/v1/chat/completions")).andExpect(jsonPath("$.data.length()").value(1));
+    }
+
+    @Test
+    void streamedStoreTrueRequestIsStoredAsACompletion() throws Exception {
+        MockMvc m = mvc();
+        MvcResult res = m.perform(post("/v1/chat/completions").contentType(MediaType.APPLICATION_JSON)
+                .content("{\"model\":\"a/m\",\"stream\":true,\"store\":true,\"metadata\":{\"k\":\"v\"},"
+                        + "\"messages\":[{\"role\":\"user\",\"content\":\"yo\"}]}"))
+                .andExpect(request().asyncStarted()).andReturn();
+        m.perform(asyncDispatch(res)).andExpect(status().isOk());
+        // MockMvc may hand the response over before the stream has ended: wait for the store
+        String id = null;
+        for (int i = 0; i < 100 && id == null; i++) {
+            String list = m.perform(get("/v1/chat/completions")).andReturn().getResponse().getContentAsString();
+            List<String> ids = com.jayway.jsonpath.JsonPath.read(list, "$.data[*].id");
+            id = ids.isEmpty() ? null : ids.get(0);
+            if (id == null) {
+                Thread.sleep(20);
+            }
+        }
+        org.assertj.core.api.Assertions.assertThat(id).isNotNull();
+
+        m.perform(get("/v1/chat/completions/" + id)).andExpect(status().isOk())
+                .andExpect(jsonPath("$.object").value("chat.completion"))
+                .andExpect(jsonPath("$.choices[0].message.content").value("hi"))
+                .andExpect(jsonPath("$.choices[0].finish_reason").value("stop"))
+                .andExpect(jsonPath("$.metadata.k").value("v"));
+        m.perform(get("/v1/chat/completions/" + id + "/messages")).andExpect(jsonPath("$.data[0].content").value("yo"));
     }
 }

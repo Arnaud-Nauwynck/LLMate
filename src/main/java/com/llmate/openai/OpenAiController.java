@@ -154,10 +154,19 @@ public class OpenAiController {
         boolean includeUsage = body.get("stream_options") instanceof Map<?, ?> so && Boolean.TRUE.equals(so.get("include_usage"));
         java.util.function.Function<String, Map<String, Object>> streamModeration = moderation == null ? null
                 : outputText -> streamModeration(moderation, req, outputText, this::moderate);
-        return gateway.chatStreamPlanAsync(req).map(plan -> withRateLimit(ResponseEntity.ok(), gateway, plan.primary())
-                .contentType(MediaType.TEXT_EVENT_STREAM)
-                .header("x-llmate-primary", plan.primary())
-                .<Object>body(withObfuscation(sse(plan.flux(), req.getModel(), includeUsage, streamModeration), body)));
+        boolean store = completions != null && Boolean.TRUE.equals(body.get("store"));
+        return gateway.chatStreamPlanAsync(req).map(plan -> {
+            Flux<LlmStreamChunk> chunks = plan.flux();
+            if (store) {
+                // rebuild the completion from the chunks and keep it once the stream has ended normally
+                StreamedCompletion collected = new StreamedCompletion(req.getModel());
+                chunks = chunks.doOnNext(collected::accept).doOnComplete(() -> storeCompletion(body, collected.toCompletion()));
+            }
+            return withRateLimit(ResponseEntity.ok(), gateway, plan.primary())
+                    .contentType(MediaType.TEXT_EVENT_STREAM)
+                    .header("x-llmate-primary", plan.primary())
+                    .<Object>body(withObfuscation(sse(chunks, req.getModel(), includeUsage, streamModeration), body));
+        });
     }
 
     /**
@@ -399,6 +408,10 @@ public class OpenAiController {
             m.put("usage", usage(r.getUsage()));
         }
         return m;
+    }
+
+    static String finishReasonOf(String f, boolean calls) {
+        return finishReason(f, calls);
     }
 
     private static String finishReason(String f, boolean calls) {

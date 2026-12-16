@@ -228,6 +228,80 @@ class OpenAiResponsesControllerTest {
         assertThat(f.lastRequest().getMessages()).extracting(x -> x.getContent()).anyMatch(t -> t != null && t.contains("Paris."));
     }
 
+    private static com.llmate.websearch.WebSearchService stubSearch(List<String> seen) {
+        var cfg = new com.llmate.config.LlmateProperties.WebSearchConfig();
+        cfg.setBackend("tavily");
+        cfg.setApiKey("k");
+        return new com.llmate.websearch.WebSearchService(cfg, (method, url, headers, body) -> {
+            seen.add(body);
+            return "{\"results\":[{\"url\":\"https://news.example.com/a\",\"title\":\"News A\",\"content\":\"Paris is the capital.\"},"
+                    + "{\"url\":\"https://other.org/b\",\"title\":\"B\",\"content\":\"more\"}]}";
+        });
+    }
+
+    @Test
+    void webSearchIsEmulatedWithTheSearchBackendWhenOneIsConfigured() throws Exception {
+        var f = RouterTestSupportAccess.scriptedToolThenText("a", OpenAiResponsesController.WEB_SEARCH_FN,
+                "{\"query\":\"capital france\"}", "Paris");
+        List<String> seen = new java.util.ArrayList<>();
+        var c = new OpenAiResponsesController(f.gateway());
+        c.setWebSearch(stubSearch(seen));
+        MockMvc m = MockMvcBuilders.standaloneSetup(c).setControllerAdvice(new OpenAiExceptionHandler()).build();
+        String out = call(m, "{\"model\":\"a/m\",\"input\":\"capital?\",\"include\":[\"web_search_call.action.sources\"],"
+                + "\"tools\":[{\"type\":\"web_search\",\"search_context_size\":\"low\","
+                + "\"filters\":{\"allowed_domains\":[\"example.com\"]}}]}");
+        assertThat(com.jayway.jsonpath.JsonPath.<List<String>>read(out, "$.output[*].type")).containsExactly("web_search_call", "message");
+        assertThat((String) com.jayway.jsonpath.JsonPath.read(out, "$.output[0].action.query")).isEqualTo("capital france");
+        assertThat(com.jayway.jsonpath.JsonPath.<List<String>>read(out, "$.output[0].action.sources[*].url"))
+                .containsExactly("https://news.example.com/a");
+        assertThat((String) com.jayway.jsonpath.JsonPath.read(out, "$.output[1].content[0].text")).isEqualTo("Paris");
+        assertThat((String) com.jayway.jsonpath.JsonPath.read(out, "$.output[1].content[0].annotations[0].type")).isEqualTo("url_citation");
+        assertThat((String) com.jayway.jsonpath.JsonPath.read(out, "$.output[1].content[0].annotations[0].title")).isEqualTo("News A");
+        assertThat((Integer) com.jayway.jsonpath.JsonPath.read(out, "$.output[1].content[0].annotations[0].end_index")).isEqualTo(5);
+        // the filter went to the backend (tavily include_domains), the context size capped the results at 3
+        assertThat(seen.get(0)).contains("\"include_domains\":[\"example.com\"]").contains("\"max_results\":3");
+        // the native option is not sent: the model got the results as a tool output
+        assertThat(f.lastRequest().getMessages()).extracting(x -> x.getContent()).anyMatch(t -> t != null && t.contains("Paris is the capital."));
+    }
+
+    @Test
+    void webSearchWithoutASearchCallAnswersFromTheFirstRound() throws Exception {
+        var f = RouterTestSupportAccess.scriptedToolCalls("a", List.of());
+        var c = new OpenAiResponsesController(f.gateway());
+        c.setWebSearch(stubSearch(new java.util.ArrayList<>()));
+        MockMvc m = MockMvcBuilders.standaloneSetup(c).setControllerAdvice(new OpenAiExceptionHandler()).build();
+        String out = call(m, "{\"model\":\"a/m\",\"input\":\"hi\",\"tools\":[{\"type\":\"web_search\"}]}");
+        assertThat(com.jayway.jsonpath.JsonPath.<List<String>>read(out, "$.output[*].type")).containsExactly("message");
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void streamedWebSearchSendsTheSearchEventsBeforeTheAnswerDeltas() throws Exception {
+        var f = RouterTestSupportAccess.scriptedToolThenStreamedText("a", OpenAiResponsesController.WEB_SEARCH_FN,
+                "{\"query\":\"capital france\"}", "Paris", "!");
+        var c = new OpenAiResponsesController(f.gateway());
+        c.setWebSearch(stubSearch(new java.util.ArrayList<>()));
+        Map<String, Object> body = new com.fasterxml.jackson.databind.ObjectMapper().readValue(
+                "{\"model\":\"a/m\",\"input\":\"capital?\",\"stream\":true,\"tools\":[{\"type\":\"web_search\"}]}",
+                new com.fasterxml.jackson.core.type.TypeReference<Map<String, Object>>() { });
+        org.springframework.http.ResponseEntity<Object> re = c.responses(body, Map.of()).block();
+        List<org.springframework.http.codec.ServerSentEvent<String>> events =
+                ((Flux<org.springframework.http.codec.ServerSentEvent<String>>) re.getBody()).collectList().block();
+        List<String> names = events.stream().map(org.springframework.http.codec.ServerSentEvent::event).toList();
+        int searched = names.indexOf("response.web_search_call.completed");
+        assertThat(searched).isPositive();
+        assertThat(names.indexOf("response.output_text.delta")).isGreaterThan(searched);
+        assertThat(names.get(names.size() - 1)).isEqualTo("response.completed");
+        String last = events.get(events.size() - 1).data();
+        assertThat(com.jayway.jsonpath.JsonPath.<List<String>>read(last, "$.response.output[*].type"))
+                .containsExactly("web_search_call", "message");
+        assertThat((String) com.jayway.jsonpath.JsonPath.read(last, "$.response.output[1].content[0].text")).isEqualTo("Paris!");
+        assertThat((String) com.jayway.jsonpath.JsonPath.read(last, "$.response.output[1].content[0].annotations[0].type"))
+                .isEqualTo("url_citation");
+        assertThat((Integer) com.jayway.jsonpath.JsonPath.read(last, "$.response.output[1].content[0].annotations[0].end_index"))
+                .isEqualTo("Paris!".length());
+    }
+
     @Test
     void backgroundFileSearchIsQueuedThenCompletedWithItsSearch() throws Exception {
         var f = RouterTestSupportAccess.scriptedToolThenText("a", OpenAiResponsesController.FILE_SEARCH_FN,

@@ -70,7 +70,8 @@ public class OpenAiResponsesController {
                 && forwarder != null && forwardedId(prev);
         Map<String, Object> moderation = OpenAiController.moderationParam(body);
         if (moderation != null && (hosted.isPresent() || upstreamPrevious || Boolean.TRUE.equals(body.get("stream"))
-                || Boolean.TRUE.equals(body.get("background")) || hasMcp(body) || hasFileSearch(body))) {
+                || Boolean.TRUE.equals(body.get("background")) || hasMcp(body) || hasFileSearch(body)
+                || (webSearch != null && hasWebSearch(body)))) {
             throw new OpenAiController.OpenAiBadRequest("'moderation' is supported on non-streamed, non-background responses"
                     + " without tools or previous_response_id", "moderation", "unsupported_parameter");
         }
@@ -128,8 +129,9 @@ public class OpenAiResponsesController {
         Map<String, Object> chatBody = toChatBody(body, history);
         LlmChatRequest req = OpenAiController.toChatRequest(chatBody, headers);
         boolean truncate = "auto".equals(body.get("truncation"));
-        if (truncate && (hasMcp(body) || hasFileSearch(body))) {
-            throw new OpenAiController.OpenAiBadRequest("truncation 'auto' is not supported with 'mcp' or 'file_search'",
+        boolean emulatedSearch = webSearch != null && hasWebSearch(body);
+        if (truncate && (hasMcp(body) || hasFileSearch(body) || emulatedSearch)) {
+            throw new OpenAiController.OpenAiBadRequest("truncation 'auto' is not supported with 'mcp', 'file_search' or an emulated 'web_search'",
                     "truncation", "unsupported_parameter");
         }
         boolean stream = Boolean.TRUE.equals(body.get("stream"));
@@ -152,6 +154,25 @@ public class OpenAiResponsesController {
                 store.save(respId, new ResponseStore.Entry(resp, inputs, transcript(chatBody, answer)));
             }
         };
+        if (emulatedSearch) {
+            if (hasMcp(body) || hasFileSearch(body) || (emulateImage && hasImageGeneration(body))) {
+                throw new OpenAiController.OpenAiBadRequest(
+                        "an emulated 'web_search' is not supported with 'mcp', 'file_search' or 'image_generation'",
+                        "tools", "unsupported_parameter");
+            }
+            Map<String, Object> wsBody = webSearchChatBody(chatBody);
+            LlmChatRequest wsReq = OpenAiController.toChatRequest(wsBody, headers);
+            if (Boolean.TRUE.equals(body.get("background"))) {
+                return backgroundTool(body, inputs, respId, () -> webSearchRun(body, wsBody, wsReq, headers, respId,
+                        backgroundSaver(respId, saver)));
+            }
+            if (stream) {
+                return Mono.just(ResponseEntity.ok().contentType(MediaType.TEXT_EVENT_STREAM).<Object>body(
+                        OpenAiController.withObfuscation(webSearchStream(body, wsBody, wsReq, headers, respId, saver), body)));
+            }
+            return Mono.fromCallable(() -> webSearchRun(body, wsBody, wsReq, headers, respId, saver))
+                    .subscribeOn(reactor.core.scheduler.Schedulers.boundedElastic());
+        }
         if (hasMcp(body)) {
             if (hasFileSearch(body)) {
                 throw new OpenAiController.OpenAiBadRequest("'mcp' tools are not supported with 'file_search'",
@@ -369,6 +390,241 @@ public class OpenAiResponsesController {
                 .contentType(MediaType.APPLICATION_JSON).<Object>body(resp);
     }
 
+    static final String WEB_SEARCH_FN = "llmate_web_search";
+
+    /** Function tool standing in for {@code web_search} when LLMate runs the search itself. */
+    private static final Map<String, Object> WEB_SEARCH_TOOL = Map.of("type", "function", "function", Map.of(
+            "name", WEB_SEARCH_FN,
+            "description", "Search the web for current information. Use this whenever the answer may depend on recent events or"
+                    + " facts you do not know. Call it with a focused search query.",
+            "parameters", Map.of("type", "object",
+                    "properties", Map.of("query", Map.of("type", "string", "description", "The search query.")),
+                    "required", List.of("query"))));
+
+    /** The chat body with the emulated search as a function tool instead of the native {@code web_search_options}. */
+    @SuppressWarnings("unchecked")
+    private static Map<String, Object> webSearchChatBody(Map<String, Object> chatBody) {
+        Map<String, Object> c = new LinkedHashMap<>(chatBody);
+        c.remove("web_search_options");
+        List<Object> tools = new ArrayList<>(c.get("tools") instanceof List<?> l ? (List<Object>) l : List.of());
+        tools.add(WEB_SEARCH_TOOL);
+        c.put("tools", tools);
+        if (c.get("tool_choice") instanceof Map<?, ?> m && ("web_search".equals(m.get("type")) || "web_search_preview".equals(m.get("type")))) {
+            c.put("tool_choice", Map.of("type", "function", "function", Map.of("name", WEB_SEARCH_FN)));
+        }
+        return c;
+    }
+
+    /** The searches of a web_search: queries run, results found, and the messages of the answer request. */
+    private record WsSearch(List<String> queries, List<com.llmate.websearch.WebSearchService.Result> results,
+            List<Map<String, Object>> messages) {
+    }
+
+    /** The {@code web_search} tool of the request, for its filters, user_location and search_context_size. */
+    @SuppressWarnings("unchecked")
+    private static Map<String, Object> webSearchTool(Map<String, Object> body) {
+        return (Map<String, Object>) ((List<?>) body.get("tools")).stream()
+                .filter(t -> t instanceof Map<?, ?> m && ("web_search".equals(m.get("type")) || "web_search_preview".equals(m.get("type"))))
+                .findFirst().orElseThrow();
+    }
+
+    /** Each call's query runs on the search backend; its results go back as the call's output. */
+    @SuppressWarnings("unchecked")
+    private WsSearch webSearchAll(List<LlmToolCall> calls, Map<String, Object> wsBody, Map<String, Object> body) {
+        Map<String, Object> tool = webSearchTool(body);
+        List<String> domains = tool.get("filters") instanceof Map<?, ?> f && f.get("allowed_domains") instanceof List<?> d
+                ? d.stream().map(String::valueOf).toList() : List.of();
+        String country = tool.get("user_location") instanceof Map<?, ?> u && u.get("country") != null ? String.valueOf(u.get("country")) : null;
+        String size = tool.get("search_context_size") instanceof String z ? z : null;
+        List<String> queries = new ArrayList<>();
+        List<com.llmate.websearch.WebSearchService.Result> results = new ArrayList<>();
+        List<Map<String, Object>> messages = new ArrayList<>((List<Map<String, Object>>) wsBody.get("messages"));
+        for (LlmToolCall c : calls) {
+            String q = "";
+            try {
+                Object v = MAPPER.readValue(c.arguments() == null ? "{}" : c.arguments(), Map.class).get("query");
+                q = v == null ? "" : String.valueOf(v);
+            } catch (Exception e) {
+                // malformed arguments: the input text is the query
+            }
+            if (q.isBlank()) {
+                q = fallbackQuery(body);
+            }
+            List<com.llmate.websearch.WebSearchService.Result> hits = webSearch.search(q, domains, country, size);
+            queries.add(q);
+            results.addAll(hits);
+            Map<String, Object> call = new LinkedHashMap<>();
+            call.put("type", "function_call");
+            call.put("call_id", c.id());
+            call.put("name", c.name());
+            call.put("arguments", c.arguments());
+            addItem(messages, call);
+            Map<String, Object> out = new LinkedHashMap<>();
+            out.put("type", "function_call_output");
+            out.put("call_id", c.id());
+            out.put("output", webSearchOutput(hits));
+            addItem(messages, out);
+        }
+        return new WsSearch(queries, results, messages);
+    }
+
+    private static String webSearchOutput(List<com.llmate.websearch.WebSearchService.Result> hits) {
+        if (hits.isEmpty()) {
+            return "No results found.";
+        }
+        StringBuilder sb = new StringBuilder();
+        int i = 1;
+        for (var h : hits) {
+            if (i > 1) {
+                sb.append("\n\n");
+            }
+            sb.append("[Result ").append(i++).append("] ").append(h.title()).append("\n").append(h.url()).append("\n")
+                    .append(h.snippet());
+        }
+        return sb.toString();
+    }
+
+    /** The {@code web_search_call} item of an emulated search: its queries, and the sources only when {@code include} asks. */
+    private static Map<String, Object> webSearchCallItem(String id, String status, List<String> queries,
+            List<com.llmate.websearch.WebSearchService.Result> results, boolean withSources) {
+        Map<String, Object> action = new LinkedHashMap<>();
+        action.put("type", "search");
+        if (!queries.isEmpty()) {
+            action.put("query", queries.get(0));
+            action.put("queries", queries);
+        }
+        if (withSources) {
+            Set<String> seen = new java.util.HashSet<>();
+            List<Map<String, Object>> sources = new ArrayList<>();
+            for (var r : results) {
+                if (seen.add(r.url())) {
+                    sources.add(Map.of("type", "url", "url", r.url()));
+                }
+            }
+            action.put("sources", sources);
+        }
+        Map<String, Object> item = new LinkedHashMap<>();
+        item.put("id", id);
+        item.put("type", "web_search_call");
+        item.put("status", status);
+        item.put("action", action);
+        return item;
+    }
+
+    private static boolean withSources(Map<String, Object> body) {
+        return body.get("include") instanceof List<?> inc && inc.contains("web_search_call.action.sources");
+    }
+
+    /** One {@code url_citation} per distinct URL of the results (the span is set where the text is known). */
+    private static List<Map<String, Object>> urlCitations(List<com.llmate.websearch.WebSearchService.Result> results) {
+        List<Map<String, Object>> out = new ArrayList<>();
+        Set<String> seen = new java.util.HashSet<>();
+        for (var r : results) {
+            if (seen.add(r.url())) {
+                Map<String, Object> a = new LinkedHashMap<>();
+                a.put("type", "url_citation");
+                a.put("url", r.url());
+                a.put("title", r.title() == null ? "" : r.title());
+                out.add(a);
+            }
+        }
+        return out;
+    }
+
+    /**
+     * Emulated {@code web_search} for any model: call 1 with a function tool, each call runs on the search backend, call 2
+     * without tools answers from the results. Output = {@code web_search_call} + message with {@code url_citation} annotations;
+     * with no search call the answer is the first round's message alone.
+     */
+    @SuppressWarnings("unchecked")
+    private ResponseEntity<Object> webSearchRun(Map<String, Object> body, Map<String, Object> wsBody, LlmChatRequest req,
+            Map<String, String> headers, String respId, Saver saver) {
+        LlmChatResponse first = gateway.chat(req);
+        List<LlmToolCall> calls = namedCalls(first, WEB_SEARCH_FN, body);
+        List<Map<String, Object>> output = new ArrayList<>();
+        LlmChatResponse last = first;
+        List<com.llmate.websearch.WebSearchService.Result> results = List.of();
+        if (calls.isEmpty()) {
+            output.addAll(outputOf(first, customToolNames(body)));
+        } else {
+            WsSearch search = webSearchAll(calls, wsBody, body);
+            results = search.results();
+            last = gateway.chat(OpenAiController.toChatRequest(answerRequest(wsBody, search.messages()), headers));
+            String text = answerText(last);
+            Map<String, Object> msg = messageItem(newId("msg_"), text, "completed");
+            List<Map<String, Object>> cites = new ArrayList<>();
+            for (Map<String, Object> c : urlCitations(results)) {
+                Map<String, Object> a = new LinkedHashMap<>(c);
+                a.put("start_index", 0);
+                a.put("end_index", text.length());
+                cites.add(a);
+            }
+            ((Map<String, Object>) ((List<Object>) msg.get("content")).get(0)).put("annotations", cites);
+            output.add(webSearchCallItem(newId("ws_"), "completed", search.queries(), results, withSources(body)));
+            output.add(msg);
+        }
+        Map<String, Object> resp = response(body, respId, last.getModel(), seconds(last), "completed", null, output, last.getUsage());
+        saver.save(resp, answerOf(output));
+        return OpenAiController.withRateLimit(ResponseEntity.ok(), gateway, last.getServedBy())
+                .contentType(MediaType.APPLICATION_JSON).<Object>body(resp);
+    }
+
+    /** {@code stream} with an emulated web_search: the search events, then the answer streams as the model sends it. */
+    private Flux<ServerSentEvent<String>> webSearchStream(Map<String, Object> body, Map<String, Object> wsBody, LlmChatRequest req,
+            Map<String, String> headers, String respId, Saver saver) {
+        return Flux.create(sink -> reactor.core.scheduler.Schedulers.boundedElastic().schedule(() -> {
+            int[] seq = {0};
+            try {
+                streamWebSearch(sink, seq, body, wsBody, req, headers, respId, saver);
+            } catch (Exception e) {
+                LlmErrorCode code = e instanceof LlmException le ? le.getErrorCode() : LlmErrorCode.LLM_INTERNAL_ERROR;
+                sink.next(ev(seq, "error", fields("code", OpenAiErrors.codeOf(code), "message", String.valueOf(e.getMessage()),
+                        "param", null)));
+            } finally {
+                sink.complete();
+            }
+        }), reactor.core.publisher.FluxSink.OverflowStrategy.BUFFER);
+    }
+
+    private void streamWebSearch(reactor.core.publisher.FluxSink<ServerSentEvent<String>> sink, int[] seq, Map<String, Object> body,
+            Map<String, Object> wsBody, LlmChatRequest req, Map<String, String> headers, String respId, Saver saver) {
+        String requested = String.valueOf(body.get("model"));
+        long created = System.currentTimeMillis() / 1000;
+        Map<String, Object> started = response(body, respId, requested, created, "in_progress", null, List.of(), null);
+        sink.next(ev(seq, "response.created", Map.of("response", started)));
+        sink.next(ev(seq, "response.in_progress", Map.of("response", started)));
+        LlmChatResponse first = gateway.chat(req);
+        List<LlmToolCall> calls = namedCalls(first, WEB_SEARCH_FN, body);
+        if (calls.isEmpty()) {
+            // no search ran (no call, or max_tool_calls 0): the first round's text is the answer
+            Map<String, Object> msg = messageItem(newId("msg_"), answerText(first), "completed");
+            List<ServerSentEvent<String>> items = new ArrayList<>();
+            itemEvents(items, seq, msg, 0);
+            items.forEach(sink::next);
+            List<Map<String, Object>> output = List.of(msg);
+            Map<String, Object> resp = response(body, respId, first.getModel(), seconds(first), "completed", null, output,
+                    first.getUsage());
+            saver.save(resp, answerOf(output));
+            sink.next(ev(seq, "response.completed", Map.of("response", resp)));
+            return;
+        }
+        String wsId = newId("ws_");
+        Map<String, Object> pending = webSearchCallItem(wsId, "in_progress", List.of(), List.of(), false);
+        sink.next(ev(seq, "response.output_item.added", fields("output_index", 0, "item", pending)));
+        sink.next(ev(seq, "response.web_search_call.in_progress", fields("item_id", wsId, "output_index", 0)));
+        sink.next(ev(seq, "response.web_search_call.searching", fields("item_id", wsId, "output_index", 0)));
+        WsSearch search = webSearchAll(calls, wsBody, body);
+        Map<String, Object> ws = webSearchCallItem(wsId, "completed", search.queries(), search.results(), withSources(body));
+        sink.next(ev(seq, "response.web_search_call.completed", fields("item_id", wsId, "output_index", 0)));
+        sink.next(ev(seq, "response.output_item.done", fields("output_index", 0, "item", ws)));
+        Flux<LlmStreamChunk> chunks = gateway.chatStreamPlan(
+                OpenAiController.toChatRequest(answerRequest(wsBody, search.messages()), headers)).flux();
+        for (ServerSentEvent<String> e : sse(chunks, body, requested, respId, saver, seq, 1, List.of(ws), false,
+                urlCitations(search.results())).toIterable()) {
+            sink.next(e);
+        }
+    }
+
     static final String IMAGE_GENERATION = "image_generation";
     static final String IMAGE_GENERATION_FN = "llmate_image_generation";
 
@@ -568,9 +824,13 @@ public class OpenAiResponsesController {
 
     /** The file_search function calls of the first round, up to max_tool_calls: the further ones are not searched. */
     private List<LlmToolCall> fileSearchCalls(LlmChatResponse first, Map<String, Object> body) {
+        return namedCalls(first, FILE_SEARCH_FN, body);
+    }
+
+    private List<LlmToolCall> namedCalls(LlmChatResponse first, String fn, Map<String, Object> body) {
         LlmMessage m1 = first.getChoices() == null || first.getChoices().isEmpty() ? null : first.getChoices().get(0).getMessage();
         List<LlmToolCall> calls = m1 == null || !m1.hasToolCalls() ? List.of()
-                : m1.getToolCalls().stream().filter(c -> FILE_SEARCH_FN.equals(c.name())).toList();
+                : m1.getToolCalls().stream().filter(c -> fn.equals(c.name())).toList();
         Integer cap = maxToolCalls(body);
         return cap != null && calls.size() > cap ? calls.subList(0, cap) : calls;
     }
@@ -1819,6 +2079,13 @@ public class OpenAiResponsesController {
 
     private com.llmate.rag.LlmRagService rag;
     private com.llmate.mcp.McpRegistry mcp;
+    private com.llmate.websearch.WebSearchService webSearch;
+
+    /** With a search backend ({@code llmate.websearch.backend}) the {@code web_search} tool is run by LLMate instead of the model's own search. */
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    void setWebSearch(com.llmate.websearch.WebSearchService webSearch) {
+        this.webSearch = webSearch;
+    }
 
     @org.springframework.beans.factory.annotation.Autowired(required = false)
     void setMcp(com.llmate.mcp.McpRegistry mcp) {
@@ -2903,7 +3170,12 @@ public class OpenAiResponsesController {
                 for (Map<String, Object> cit : citations) {
                     openText.accept(out);
                     Map<String, Object> a = new LinkedHashMap<>(cit);
-                    a.put("index", text.length());
+                    if ("url_citation".equals(cit.get("type"))) {
+                        a.put("start_index", 0);
+                        a.put("end_index", text.length());
+                    } else {
+                        a.put("index", text.length());
+                    }
                     annots.add(a);
                     out.add(ev(seq, "response.output_text.annotation.added", fields("item_id", msgId, "output_index", msgIdx[0],
                             "content_index", 0, "annotation_index", annots.size() - 1, "annotation", a)));

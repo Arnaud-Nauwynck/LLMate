@@ -85,6 +85,8 @@ public class OpenAiCompletionsController {
     }
 
     private Mono<ResponseEntity<Object>> chatBridge(Map<String, Object> body, Map<String, String> headers) {
+        // Streamed fan-out is refused: LlmStreamChunk carries no choice index, so the chunks of several choices cannot be told
+        // apart. Same for suffix and best_of > 1 (no bridge support). Documented in _arnaud/TODO-parity-OpenAI-apis.md.
         if (Boolean.TRUE.equals(body.get("stream")) && body.get("n") instanceof Number n && n.intValue() > 1) {
             throw new OpenAiController.OpenAiBadRequest("'n' > 1 is not supported with stream", "n", "unsupported_parameter");
         }

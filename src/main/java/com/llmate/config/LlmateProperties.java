@@ -48,6 +48,7 @@ public class LlmateProperties {
     private final StoreConfig store = new StoreConfig();
     private final OpenAiPassthroughConfig openaiPassthrough = new OpenAiPassthroughConfig();
     private final McpConfig mcp = new McpConfig();
+    private final WebSearchConfig websearch = new WebSearchConfig();
     private List<ModelEntry> modelList = new ArrayList<>();
     /** Shared credential blocks ({@code llmate.credentials.<name>.api-key / base-url}) a model-list entry names with {@code credential-name}. */
     private Map<String, Credential> credentials = new HashMap<>();
@@ -355,6 +356,37 @@ public class LlmateProperties {
         public void setUrl(String v) { this.url = v; }
         public java.util.Map<String, String> getHeaders() { return headers; }
         public void setHeaders(java.util.Map<String, String> v) { this.headers = v; }
+    }
+
+    public WebSearchConfig getWebsearch() {
+        return websearch;
+    }
+
+    /**
+     * Search backend that runs the {@code web_search} tool of {@code /v1/responses} in the gateway, for models without native
+     * search ({@code llmate.websearch.*}). Without a {@code backend} the tool maps to the chat {@code web_search_options}.
+     */
+    public static class WebSearchConfig {
+        /** {@code searxng}, {@code brave} or {@code tavily}; empty disables the emulation. */
+        private String backend;
+        /** Endpoint: base URL of the SearxNG instance; optional override for brave and tavily. */
+        private String url;
+        /** API key (brave subscription token, tavily key). */
+        private String apiKey;
+        /** Results per search at {@code search_context_size} medium (low: 3, high: 10). */
+        private int maxResults = 5;
+        /** Timeout of each search, in seconds. */
+        private int timeoutSeconds = 15;
+        public String getBackend() { return backend; }
+        public void setBackend(String v) { this.backend = v; }
+        public String getUrl() { return url; }
+        public void setUrl(String v) { this.url = v; }
+        public String getApiKey() { return apiKey; }
+        public void setApiKey(String v) { this.apiKey = v; }
+        public int getMaxResults() { return maxResults; }
+        public void setMaxResults(int v) { this.maxResults = v; }
+        public int getTimeoutSeconds() { return timeoutSeconds; }
+        public void setTimeoutSeconds(int v) { this.timeoutSeconds = v; }
     }
 
     public OpenAiPassthroughConfig getOpenaiPassthrough() {

@@ -370,3 +370,11 @@ management.tracing.sampling.probability=1.0
 #llmate.model-list[1].base-url=https://my-resource.openai.azure.com
 #llmate.model-list[1].api-key=${AZURE_OPENAI_API_KEY}
 #llmate.model-list[1].api-version=2024-10-21
+
+# --- web_search tool of /v1/responses run by LLMate (any model) ---
+# Without a backend, web_search maps to the model's own search (chat web_search_options).
+#llmate.websearch.backend=searxng
+#llmate.websearch.url=http://localhost:8080
+#llmate.websearch.api-key=${SEARCH_API_KEY}
+#llmate.websearch.max-results=5
+#llmate.websearch.timeout-seconds=15

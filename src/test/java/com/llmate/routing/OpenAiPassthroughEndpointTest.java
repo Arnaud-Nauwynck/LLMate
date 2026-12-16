@@ -155,4 +155,28 @@ class OpenAiPassthroughEndpointTest {
                         .content("{\"model\":\"a/gpt-4o\",\"input\":\"hi\"}"))
                 .andExpect(status().isBadRequest());
     }
+
+    /**
+     * Audio voices and voice consents (LLMate_work-2vi.2) are not bridged: the catch-all forwards them to a passthrough
+     * deployment, with the model routed as for any other path. No passthrough deployment means an OpenAI-shaped refusal.
+     */
+    @Test
+    void audioVoicesAndVoiceConsentsAreForwardedToAPassthroughDeployment() throws Exception {
+        Wire a = new Wire(Set.of(LlmCapability.PASSTHROUGH));
+        mvc(a, null).perform(post("/v1/audio/voices").contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"model\":\"a/gpt-4o-mini-tts\",\"name\":\"x\",\"audio_sample\":\"data\"}"))
+                .andExpect(status().isOk());
+        assertThat(a.calls.get(0).path()).isEqualTo("/audio/voices");
+        assertThat(new String(a.calls.get(0).body(), StandardCharsets.UTF_8)).contains("\"model\":\"gpt-4o-mini-tts\"");
+        mvc(a, null).perform(get("/v1/audio/voice_consents?limit=5").header("x-llmate-model", "a/gpt-4o-mini-tts"))
+                .andExpect(status().isOk());
+        assertThat(a.calls.get(1).path()).isEqualTo("/audio/voice_consents");
+        assertThat(a.calls.get(1).query()).isEqualTo("limit=5");
+        Wire b = new Wire(Set.of(LlmCapability.CHAT));
+        mvc(b, null).perform(post("/v1/audio/voices").contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"model\":\"a/gpt-4o-mini-tts\"}"))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.error.type").value("invalid_request_error"));
+        assertThat(b.calls).isEmpty();
+    }
 }

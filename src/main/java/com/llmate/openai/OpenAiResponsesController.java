@@ -20,7 +20,7 @@ import java.util.*;
  * a chat-completions body (same routing, fallbacks, limits, cost), the answer is translated back to {@code output}
  * items. {@code background:true} runs the call on this instance and is polled with GET (cancel disposes it).
  * {@code previous_response_id} / {@code conversation} use LLMate's stores. {@code mcp}, {@code file_search} and
- * {@code web_search} are bridged; other built-in tools are forwarded raw to an {@code openai-passthrough} deployment
+ * {@code web_search} are bridged; image_generation is emulated on the images gateway when no wire deployment serves the model; other built-in tools are forwarded raw to an {@code openai-passthrough} deployment
  * ({@link ResponsesForwarder}), else refused (400).
  */
 @RestController
@@ -56,7 +56,12 @@ public class OpenAiResponsesController {
     @PostMapping("/responses")
     public Mono<ResponseEntity<Object>> responses(@RequestBody Map<String, Object> body,
             @RequestHeader Map<String, String> headers) {
-        java.util.Optional<String> hosted = ResponsesForwarder.hostedTool(body);
+        return responses(body, headers, false);
+    }
+
+    /** {@code emulateImage}: the {@code image_generation} tool is run by LLMate (no wire deployment serves the model). */
+    private Mono<ResponseEntity<Object>> responses(Map<String, Object> body, Map<String, String> headers, boolean emulateImage) {
+        java.util.Optional<String> hosted = ResponsesForwarder.hostedTool(body, emulateImage);
         if (hosted.isEmpty() && body.get("prompt") != null) {
             // a stored prompt template goes raw to an openai-passthrough deployment, as built-in tools do
             hosted = java.util.Optional.of(ResponsesForwarder.PROMPT_TEMPLATE);
@@ -85,8 +90,17 @@ public class OpenAiResponsesController {
                 onDone = out -> appendItems(convId, inputs, out);
             }
             java.util.function.Consumer<List<Map<String, Object>>> keep = onDone;
-            return Mono.fromCallable(() -> forwarder.create(body, tool, keep))
+            if (IMAGE_GENERATION.equals(tool) && forwarder == null) {
+                return responses(body, headers, true);
+            }
+            Mono<ResponseEntity<Object>> forwarded = Mono.fromCallable(() -> forwarder.create(body, tool, keep))
                     .subscribeOn(reactor.core.scheduler.Schedulers.boundedElastic());
+            // no wire deployment serves the model: the image_generation tool runs on the images gateway instead
+            return IMAGE_GENERATION.equals(tool)
+                    ? forwarded.onErrorResume(OpenAiController.OpenAiBadRequest.class,
+                            e -> "unsupported_parameter".equals(e.code()) && "tools".equals(e.param())
+                                    ? responses(body, headers, true) : Mono.error(e))
+                    : forwarded;
         }
         if (Boolean.TRUE.equals(body.get("background")) && Boolean.TRUE.equals(body.get("stream"))) {
             // background + stream: the run is queued as a plain background call, then its events are streamed (response.queued
@@ -157,6 +171,24 @@ public class OpenAiResponsesController {
                                 OpenAiController.withObfuscation(mcpStream(setup, body, chatBody, headers, respId, saver, decisions), body)));
             }
             return Mono.fromCallable(() -> mcpLoop(body, chatBody, headers, respId, saver, decisions))
+                    .subscribeOn(reactor.core.scheduler.Schedulers.boundedElastic());
+        }
+        if (emulateImage && hasImageGeneration(body)) {
+            if (Boolean.TRUE.equals(body.get("background"))) {
+                return backgroundTool(body, inputs, respId, () -> imageGeneration(body, chatBody, req, headers, respId,
+                        backgroundSaver(respId, saver)));
+            }
+            if (stream) {
+                return Mono.fromCallable(() -> imageGeneration(body, chatBody, req, headers, respId, saver))
+                        .subscribeOn(reactor.core.scheduler.Schedulers.boundedElastic())
+                        .map(entity -> {
+                            @SuppressWarnings("unchecked")
+                            Map<String, Object> resp = (Map<String, Object>) entity.getBody();
+                            return ResponseEntity.ok().contentType(MediaType.TEXT_EVENT_STREAM)
+                                    .<Object>body(OpenAiController.withObfuscation(replay(resp), body));
+                        });
+            }
+            return Mono.fromCallable(() -> imageGeneration(body, chatBody, req, headers, respId, saver))
                     .subscribeOn(reactor.core.scheduler.Schedulers.boundedElastic());
         }
         if (hasFileSearch(body)) {
@@ -335,6 +367,133 @@ public class OpenAiResponsesController {
         saver.save(resp, answerOf(output));
         return OpenAiController.withRateLimit(ResponseEntity.ok(), gateway, last.getServedBy())
                 .contentType(MediaType.APPLICATION_JSON).<Object>body(resp);
+    }
+
+    static final String IMAGE_GENERATION = "image_generation";
+    static final String IMAGE_GENERATION_FN = "llmate_image_generation";
+
+    static boolean hasImageGeneration(Map<String, Object> body) {
+        return body.get("tools") instanceof List<?> l && l.stream().anyMatch(t -> t instanceof Map<?, ?> m && IMAGE_GENERATION.equals(m.get("type")));
+    }
+
+    /** Function tool standing in for {@code image_generation}: the model writes the prompt, LLMate draws the image. */
+    private static final Map<String, Object> IMAGE_GENERATION_TOOL = Map.of("type", "function", "function", Map.of(
+            "name", IMAGE_GENERATION_FN,
+            "description", "Generate an image from a text description. The image is shown to the user directly.",
+            "parameters", Map.of("type", "object",
+                    "properties", Map.of("prompt", Map.of("type", "string", "description", "A detailed description of the image.")),
+                    "required", List.of("prompt"))));
+
+    /**
+     * Emulated {@code image_generation} for models no wire deployment serves: call 1 with a function tool, each call runs
+     * on the images gateway ({@link LlmGateway#generateImageWithMeta}, priced as an image), call 2 without the tool says
+     * what was drawn. Output = {@code image_generation_call} items (base64 {@code result}) + message.
+     */
+    @SuppressWarnings("unchecked")
+    private ResponseEntity<Object> imageGeneration(Map<String, Object> body, Map<String, Object> chatBody, LlmChatRequest req,
+            Map<String, String> headers, String respId, Saver saver) {
+        Map<String, Object> tool = (Map<String, Object>) ((List<?>) body.get("tools")).stream()
+                .filter(t -> t instanceof Map<?, ?> m && IMAGE_GENERATION.equals(m.get("type"))).findFirst().orElseThrow();
+        LlmChatResponse first = gateway.chat(req);
+        LlmMessage m1 = first.getChoices() == null || first.getChoices().isEmpty() ? null : first.getChoices().get(0).getMessage();
+        List<LlmToolCall> all = m1 == null || !m1.hasToolCalls() ? List.of() : m1.getToolCalls();
+        boolean onlyImages = !all.isEmpty() && all.stream().allMatch(c -> IMAGE_GENERATION_FN.equals(c.name()));
+        List<Map<String, Object>> output = new ArrayList<>();
+        LlmChatResponse last = first;
+        if (!onlyImages) {
+            output.addAll(outputOf(first, customToolNames(body)));
+        } else {
+            Integer cap = maxToolCalls(body);
+            List<LlmToolCall> calls = cap != null && all.size() > cap ? all.subList(0, cap) : all;
+            List<Map<String, Object>> messages = new ArrayList<>((List<Map<String, Object>>) chatBody.get("messages"));
+            for (LlmToolCall c : calls) {
+                String prompt = "";
+                try {
+                    Object p = MAPPER.readValue(c.arguments() == null ? "{}" : c.arguments(), Map.class).get("prompt");
+                    prompt = p == null ? "" : String.valueOf(p);
+                } catch (Exception e) {
+                    // malformed arguments: the input text is the prompt
+                }
+                if (prompt.isBlank()) {
+                    prompt = fallbackQuery(body);
+                }
+                output.add(drawImage(tool, prompt));
+                Map<String, Object> call = new LinkedHashMap<>();
+                call.put("type", "function_call");
+                call.put("call_id", c.id());
+                call.put("name", c.name());
+                call.put("arguments", c.arguments());
+                addItem(messages, call);
+                Map<String, Object> out = new LinkedHashMap<>();
+                out.put("type", "function_call_output");
+                out.put("call_id", c.id());
+                out.put("output", "The image was generated and is shown to the user.");
+                addItem(messages, out);
+            }
+            last = gateway.chat(OpenAiController.toChatRequest(answerRequest(chatBody, messages), headers));
+            output.add(messageItem(newId("msg_"), answerText(last), "completed"));
+        }
+        Map<String, Object> resp = response(body, respId, last.getModel(), seconds(last), "completed", null, output, last.getUsage());
+        saver.save(resp, answerOf(output));
+        return OpenAiController.withRateLimit(ResponseEntity.ok(), gateway, last.getServedBy())
+                .contentType(MediaType.APPLICATION_JSON).<Object>body(resp);
+    }
+
+    /** One {@code image_generation_call} item: the tool's settings go to the images gateway, the picture comes back as base64. */
+    private Map<String, Object> drawImage(Map<String, Object> tool, String prompt) {
+        String model = tool.get("model") instanceof String m ? m : "gpt-image-1";
+        Map<String, Object> wire = new LinkedHashMap<>();
+        wire.put("model", model);
+        wire.put("prompt", prompt);
+        wire.put("n", 1);
+        Map<String, Object> options = new LinkedHashMap<>();
+        for (String k : List.of("size", "quality", "background", "output_format", "output_compression", "moderation")) {
+            if (tool.get(k) != null && !"auto".equals(tool.get(k))) {
+                wire.put(k, tool.get(k));
+                if (!"size".equals(k) && !"quality".equals(k)) {
+                    options.put(k, tool.get(k));
+                }
+            }
+        }
+        LlmImageRequest ireq = new LlmImageRequest(null, prompt, model, 1,
+                wire.get("size") instanceof String z ? z : null, wire.get("quality") instanceof String q ? q : null,
+                null, options, wire);
+        var meta = gateway.generateImageWithMeta(ireq);
+        LlmImageResponse r = meta.value();
+        Double byTokens = gateway.tokenImageCostOfServed(meta.servedBy(), r.getWireBody());
+        gateway.recordSpendOfServed(meta.servedBy(), byTokens != null ? byTokens
+                : gateway.imageCostOfServed(meta.servedBy(), r.getImages().size(), ireq.getSize(), ireq.getQuality()));
+        if (r.getImages() == null || r.getImages().isEmpty()) {
+            throw new IllegalStateException("the image provider returned no image");
+        }
+        var img = r.getImages().get(0);
+        String b64 = img.getB64Json() != null ? img.getB64Json() : downloadBase64(img.getUrl());
+        Map<String, Object> item = new LinkedHashMap<>();
+        item.put("id", newId("ig_"));
+        item.put("type", "image_generation_call");
+        item.put("status", "completed");
+        item.put("background", tool.get("background") instanceof String b && !"auto".equals(b) ? b : "opaque");
+        item.put("output_format", tool.get("output_format") instanceof String f ? f : "png");
+        item.put("quality", tool.get("quality") instanceof String q && !"auto".equals(q) ? q : "medium");
+        item.put("size", tool.get("size") instanceof String z && !"auto".equals(z) ? z : "1024x1024");
+        item.put("revised_prompt", img.getRevisedPrompt() != null ? img.getRevisedPrompt() : prompt);
+        item.put("result", b64);
+        return item;
+    }
+
+    private static String downloadBase64(String url) {
+        if (url == null) {
+            throw new IllegalStateException("the image provider returned neither base64 data nor a url");
+        }
+        try {
+            var http = java.net.http.HttpClient.newBuilder().followRedirects(java.net.http.HttpClient.Redirect.NORMAL)
+                    .connectTimeout(java.time.Duration.ofSeconds(10)).build();
+            var resp = http.send(java.net.http.HttpRequest.newBuilder(java.net.URI.create(url))
+                    .timeout(java.time.Duration.ofSeconds(60)).build(), java.net.http.HttpResponse.BodyHandlers.ofByteArray());
+            return java.util.Base64.getEncoder().encodeToString(resp.body());
+        } catch (java.io.IOException | InterruptedException | IllegalArgumentException e) {
+            throw new IllegalStateException("could not download the generated image: " + e.getMessage(), e);
+        }
     }
 
     /**
@@ -1799,6 +1958,10 @@ public class OpenAiResponsesController {
                     c.put("web_search_options", wso);
                     continue;
                 }
+                if (IMAGE_GENERATION.equals(tm.get("type"))) {
+                    out.add(IMAGE_GENERATION_TOOL);
+                    continue;
+                }
                 if ("custom".equals(tm.get("type"))) {
                     out.add(customAsFunction(tm));
                     continue;
@@ -2555,6 +2718,14 @@ public class OpenAiResponsesController {
                 out.add(ev(seq, "response.web_search_call.in_progress", fields("item_id", id, "output_index", idx)));
                 out.add(ev(seq, "response.web_search_call.searching", fields("item_id", id, "output_index", idx)));
                 out.add(ev(seq, "response.web_search_call.completed", fields("item_id", id, "output_index", idx)));
+            }
+            case "image_generation_call" -> {
+                pending.put("status", "in_progress");
+                pending.put("result", null);
+                out.add(ev(seq, "response.output_item.added", fields("output_index", idx, "item", pending)));
+                out.add(ev(seq, "response.image_generation_call.in_progress", fields("item_id", id, "output_index", idx)));
+                out.add(ev(seq, "response.image_generation_call.generating", fields("item_id", id, "output_index", idx)));
+                out.add(ev(seq, "response.image_generation_call.completed", fields("item_id", id, "output_index", idx)));
             }
             default -> out.add(ev(seq, "response.output_item.added", fields("output_index", idx, "item", pending)));
         }

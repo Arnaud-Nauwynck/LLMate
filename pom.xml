@@ -182,6 +182,13 @@
             <artifactId>reactor-test</artifactId>
             <scope>test</scope>
         </dependency>
+        <!-- full JSON-schema validation of responses and SSE events against the copied OpenAI specs -->
+        <dependency>
+            <groupId>com.networknt</groupId>
+            <artifactId>json-schema-validator</artifactId>
+            <version>1.5.1</version>
+            <scope>test</scope>
+        </dependency>
 
             <!-- JDBC store tests (llmate.store.type=jdbc runs on any JDBC driver the application adds) -->
         <!-- JDBC driver for the pgvector semantic cache (llmate.cache.semantic.type=pgvector) -->

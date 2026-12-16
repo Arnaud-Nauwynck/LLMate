@@ -60,11 +60,17 @@ final class ResponsesForwarder {
 
     /** The type of the first tool the bridge cannot run, if any. */
     static Optional<String> hostedTool(Map<String, Object> body) {
+        return hostedTool(body, false);
+    }
+
+    /** As {@link #hostedTool(Map)}; with {@code emulateImage} the {@code image_generation} tool counts as bridged (run by LLMate). */
+    static Optional<String> hostedTool(Map<String, Object> body, boolean emulateImage) {
         if (!(body.get("tools") instanceof List<?> tools)) {
             return Optional.empty();
         }
         for (Object t : tools) {
-            if (t instanceof Map<?, ?> m && !BRIDGED_TOOLS.contains(String.valueOf(m.get("type"))) && !clientShell(m)) {
+            if (t instanceof Map<?, ?> m && !BRIDGED_TOOLS.contains(String.valueOf(m.get("type"))) && !clientShell(m)
+                    && !(emulateImage && "image_generation".equals(m.get("type")))) {
                 return Optional.of(String.valueOf(m.get("type")));
             }
         }

@@ -39,7 +39,13 @@ final class ResponsesForwarder {
     /** Pseudo tool type of a stored prompt template ({@code prompt}: id, version, variables), forwarded raw like a built-in tool. */
     static final String PROMPT_TEMPLATE = "prompt";
 
-    static final Set<String> BRIDGED_TOOLS = Set.of("function", "custom", "mcp", "file_search", "web_search", "web_search_preview");
+    static final Set<String> BRIDGED_TOOLS = Set.of("function", "custom", "mcp", "file_search", "web_search", "web_search_preview",
+            "web_search_2025_08_26");
+
+    /** The web search tool types: {@code web_search}, its preview and its dated alias. */
+    static boolean isWebSearch(Object type) {
+        return "web_search".equals(type) || "web_search_preview".equals(type) || "web_search_2025_08_26".equals(type);
+    }
 
     private static final ObjectMapper MAPPER = new ObjectMapper();
 

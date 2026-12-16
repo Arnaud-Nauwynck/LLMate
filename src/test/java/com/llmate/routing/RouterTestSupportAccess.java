@@ -28,6 +28,11 @@ public final class RouterTestSupportAccess {
         return of(new RouterTestSupport.FakeAdapter(id).thenOk(text));
     }
 
+    /** A fake whose streamed answer is {@code stream} (e.g. a sink the test emits into step by step). */
+    public static Fixture scriptedStream(String id, java.util.function.Supplier<reactor.core.publisher.Flux<com.llmate.model.LlmStreamChunk>> stream) {
+        return of(new RouterTestSupport.FakeAdapter(id).thenStream(stream));
+    }
+
     /** As {@link #scripted} with the response cache enabled. */
     public static Fixture scriptedCached(String id, String text) {
         var a = new RouterTestSupport.FakeAdapter(id).thenOk(text);

@@ -66,6 +66,16 @@ public class ResponseStore {
         }
     }
 
+    /**
+     * Adds one event to the stored events of {@code id}, so a reader polling the store sees a background run's events while
+     * it is still going. One writer per response (the run), so the read-modify-write needs no lock.
+     */
+    public void appendEvent(String id, Event event) {
+        List<Event> all = new java.util.ArrayList<>(events(id));
+        all.add(event);
+        saveEvents(id, all);
+    }
+
     /** The stored events of {@code id} in order; empty when none were recorded (or they expired). */
     public List<Event> events(String id) {
         return store.get(eventsKey(id)).map(s -> {

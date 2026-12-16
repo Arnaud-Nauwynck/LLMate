@@ -49,6 +49,14 @@ public class OpenAiResponsesController {
         this.forwarder = new ResponsesForwarder(gateway, affinity);
     }
 
+    /** Stored prompt templates ({@code llmate.prompts}); without any, {@code prompt} goes raw to a wire deployment. */
+    private PromptTemplates prompts = new PromptTemplates(Map.of());
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    void setProps(com.llmate.config.LlmateProperties props) {
+        this.prompts = new PromptTemplates(props.getPrompts());
+    }
+
     public OpenAiResponsesController(LlmGateway gateway) {
         this(gateway, new ResponseStore(), new ConversationStore());
     }
@@ -56,11 +64,20 @@ public class OpenAiResponsesController {
     @PostMapping("/responses")
     public Mono<ResponseEntity<Object>> responses(@RequestBody Map<String, Object> body,
             @RequestHeader Map<String, String> headers) {
-        return responses(body, headers, false);
+        return responses(body, headers, false, false);
     }
 
-    /** {@code emulateImage}: the {@code image_generation} tool is run by LLMate (no wire deployment serves the model). */
     private Mono<ResponseEntity<Object>> responses(Map<String, Object> body, Map<String, String> headers, boolean emulateImage) {
+        return responses(body, headers, emulateImage, false);
+    }
+
+    /**
+     * {@code emulateImage}: the {@code image_generation} tool is run by LLMate (no wire deployment serves the model).
+     * {@code liveEvents}: a background + stream request whose plain model call streams its events into the store as they come.
+     */
+    private Mono<ResponseEntity<Object>> responses(Map<String, Object> request, Map<String, String> headers, boolean emulateImage,
+            boolean liveEvents) {
+        Map<String, Object> body = prompts.expand(request);
         java.util.Optional<String> hosted = ResponsesForwarder.hostedTool(body, emulateImage);
         if (hosted.isEmpty() && body.get("prompt") != null) {
             // a stored prompt template goes raw to an openai-passthrough deployment, as built-in tools do
@@ -108,7 +125,7 @@ public class OpenAiResponsesController {
             // first); the events are stored when the run ends, and GET /responses/{id}?stream=true&starting_after=N resumes them
             Map<String, Object> queuedBody = new LinkedHashMap<>(body);
             queuedBody.put("stream", false);
-            return responses(queuedBody, headers).map(entity -> {
+            return responses(queuedBody, headers, false, true).map(entity -> {
                 if (!(entity.getBody() instanceof Map<?, ?> queued) || !"queued".equals(queued.get("status"))) {
                     return entity;
                 }
@@ -118,7 +135,7 @@ public class OpenAiResponsesController {
                 echoed.put("stream", true);
                 Flux<ServerSentEvent<String>> events = Flux.concat(
                         Flux.just(ev(new int[] {0}, "response.queued", Map.of("response", echoed))),
-                        resume(String.valueOf(resp.get("id")), -1));
+                        resume(String.valueOf(resp.get("id")), 0));
                 return ResponseEntity.ok().contentType(MediaType.TEXT_EVENT_STREAM)
                         .<Object>body(OpenAiController.withObfuscation(events, body));
             });
@@ -233,6 +250,10 @@ public class OpenAiResponsesController {
             Map<String, Object> queued = response(body, respId, null, now, "queued", null, List.of(), null);
             queued.put("background", true);
             store.save(respId, new ResponseStore.Entry(queued, inputs, List.of()));
+            if (liveEvents) {
+                running.put(respId, liveBackground(body, respId, req, truncate, saver, inputs, now));
+                return Mono.just(ResponseEntity.ok().contentType(MediaType.APPLICATION_JSON).<Object>body(queued));
+            }
             running.put(respId, Mono.fromCallable(() -> chatFitting(req, truncate))
                     .subscribeOn(reactor.core.scheduler.Schedulers.boundedElastic())
                     .doFinally(sig -> running.remove(respId))
@@ -409,7 +430,7 @@ public class OpenAiResponsesController {
         List<Object> tools = new ArrayList<>(c.get("tools") instanceof List<?> l ? (List<Object>) l : List.of());
         tools.add(WEB_SEARCH_TOOL);
         c.put("tools", tools);
-        if (c.get("tool_choice") instanceof Map<?, ?> m && ("web_search".equals(m.get("type")) || "web_search_preview".equals(m.get("type")))) {
+        if (c.get("tool_choice") instanceof Map<?, ?> m && ResponsesForwarder.isWebSearch(m.get("type"))) {
             c.put("tool_choice", Map.of("type", "function", "function", Map.of("name", WEB_SEARCH_FN)));
         }
         return c;
@@ -424,7 +445,7 @@ public class OpenAiResponsesController {
     @SuppressWarnings("unchecked")
     private static Map<String, Object> webSearchTool(Map<String, Object> body) {
         return (Map<String, Object>) ((List<?>) body.get("tools")).stream()
-                .filter(t -> t instanceof Map<?, ?> m && ("web_search".equals(m.get("type")) || "web_search_preview".equals(m.get("type"))))
+                .filter(t -> t instanceof Map<?, ?> m && ResponsesForwarder.isWebSearch(m.get("type")))
                 .findFirst().orElseThrow();
     }
 
@@ -1598,6 +1619,70 @@ public class OpenAiResponsesController {
         return Mono.just(ResponseEntity.ok().contentType(MediaType.APPLICATION_JSON).<Object>body(queued));
     }
 
+    /**
+     * The plain model call of a background + stream request, run on the background executor: each event is stored as it is
+     * produced (numbered from 1, {@code response.queued} being 0), so a reader sees the run progress. The final response is
+     * saved only after its last event, so a terminal status always finds every event stored.
+     */
+    private reactor.core.Disposable liveBackground(Map<String, Object> body, String respId, LlmChatRequest req, boolean truncate,
+            Saver saver, List<Map<String, Object>> inputs, long created) {
+        int[] seq = {1};
+        Object[] final_ = new Object[2];
+        Saver deferred = (resp, answer) -> {
+            final_[0] = resp;
+            final_[1] = answer;
+        };
+        java.util.function.Supplier<Boolean> cancelled = () -> store.load(respId)
+                .map(e -> "cancelled".equals(e.response().get("status"))).orElse(true);
+        String[] streamError = {null};
+        // the failed event ends the stored events, then the failed response is saved (a reader sees the status last)
+        java.util.function.Consumer<String> fail = message -> {
+            Map<String, Object> failed = response(body, respId, null, created, "failed", null, List.of(), null);
+            failed.put("background", true);
+            failed.put("error", Map.of("code", "server_error", "message", message));
+            ServerSentEvent<String> e = ev(seq, "response.failed", Map.of("response", failed));
+            store.appendEvent(respId, new ResponseStore.Event(e.event(), e.data()));
+            store.save(respId, new ResponseStore.Entry(failed, inputs, List.of()));
+        };
+        return planFitting(req, truncate)
+                .flatMapMany(plan -> webSearchSse(plan.flux(), body, req.getModel(), respId, deferred, seq))
+                .subscribeOn(reactor.core.scheduler.Schedulers.boundedElastic())
+                .doFinally(sig -> running.remove(respId))
+                .subscribe(e -> {
+                    if (cancelled.get()) {
+                        return;
+                    }
+                    if ("error".equals(e.event())) {
+                        // the stream turns a failed model call into an error event, then ends without a final response
+                        try {
+                            streamError[0] = MAPPER.readTree(e.data()).path("message").asText("the model call failed");
+                        } catch (JsonProcessingException ex) {
+                            streamError[0] = "the model call failed";
+                        }
+                        return;
+                    }
+                    store.appendEvent(respId, new ResponseStore.Event(e.event(), e.data()));
+                }, err -> {
+                    if (!cancelled.get()) {
+                        fail.accept(String.valueOf(err.getMessage()));
+                    }
+                }, () -> {
+                    if (cancelled.get()) {
+                        return;
+                    }
+                    if (final_[0] == null) {
+                        fail.accept(streamError[0] != null ? streamError[0] : "the model call ended without an answer");
+                        return;
+                    }
+                    @SuppressWarnings("unchecked")
+                    Map<String, Object> resp = (Map<String, Object>) final_[0];
+                    resp.put("background", true);
+                    @SuppressWarnings("unchecked")
+                    Map<String, Object> answer = (Map<String, Object>) final_[1];
+                    saver.save(resp, answer);
+                });
+    }
+
     /** The saver of a background tool loop: skipped once cancelled, else marks the response background and stores its events. */
     private Saver backgroundSaver(String respId, Saver saver) {
         return (resp, answer) -> {
@@ -2030,7 +2115,7 @@ public class OpenAiResponsesController {
 
     static boolean hasWebSearch(Map<String, Object> body) {
         return body.get("tools") instanceof List<?> l && l.stream().anyMatch(t -> t instanceof Map<?, ?> m
-                && ("web_search".equals(m.get("type")) || "web_search_preview".equals(m.get("type"))));
+                && ResponsesForwarder.isWebSearch(m.get("type")));
     }
 
     /**
@@ -2214,7 +2299,7 @@ public class OpenAiResponsesController {
                     }
                     continue;
                 }
-                if ("web_search".equals(tm.get("type")) || "web_search_preview".equals(tm.get("type"))) {
+                if (ResponsesForwarder.isWebSearch(tm.get("type"))) {
                     // LiteLLM: the tool becomes the chat param web_search_options (search_context_size, user_location)
                     Map<String, Object> wso = new LinkedHashMap<>();
                     for (String k : List.of("search_context_size", "user_location")) {
@@ -2362,6 +2447,12 @@ public class OpenAiResponsesController {
                 if (item.get("encrypted_content") instanceof String summary && !summary.isEmpty()) {
                     messages.add(msg("user", summary));
                 }
+            }
+            case "code_interpreter_call", "web_search_call", "file_search_call", "image_generation_call", "mcp_call",
+                    "mcp_list_tools", "mcp_approval_request", "tool_search_call", "tool_search_output", "program",
+                    "program_output", "additional_tools", "configuration_update", "compaction_trigger" -> {
+                // records of hosted-tool work a previous response produced: a client replaying that output as input is
+                // accepted; a chat model has no turn to give them (the answer message carries their result), so they drop
             }
             default -> throw new OpenAiController.OpenAiBadRequest("input item type '" + type + "' is not supported",
                     "input", "unsupported_parameter");
@@ -3026,10 +3117,15 @@ public class OpenAiResponsesController {
      */
     static Flux<ServerSentEvent<String>> webSearchSse(Flux<LlmStreamChunk> chunks, Map<String, Object> req, String requestedModel,
             String respId, Saver saver) {
+        return webSearchSse(chunks, req, requestedModel, respId, saver, new int[] {0});
+    }
+
+    /** As above, numbering the events from the shared {@code seq} counter. */
+    static Flux<ServerSentEvent<String>> webSearchSse(Flux<LlmStreamChunk> chunks, Map<String, Object> req, String requestedModel,
+            String respId, Saver saver, int[] seq) {
         if (!hasWebSearch(req)) {
-            return sse(chunks, req, requestedModel, respId, saver);
+            return sse(chunks, req, requestedModel, respId, saver, seq, 0, List.of(), true, List.of());
         }
-        int[] seq = {0};
         long created = System.currentTimeMillis() / 1000;
         List<ServerSentEvent<String>> lead = new ArrayList<>();
         lead.add(ev(seq, "response.created", Map.of("response", response(req, respId, requestedModel, created, "in_progress", null, List.of(), null))));

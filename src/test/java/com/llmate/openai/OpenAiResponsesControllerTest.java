@@ -699,7 +699,9 @@ class OpenAiResponsesControllerTest {
 
     @Test
     void backgroundWithStreamSendsQueuedThenTheStoredEvents() throws Exception {
-        var f = RouterTestSupportAccess.scripted("a", "bg answer");
+        var f = RouterTestSupportAccess.scriptedStream("a", () -> reactor.core.publisher.Flux.just(
+                com.llmate.model.LlmStreamChunk.token("s", "a", "m", "bg answer"),
+                com.llmate.model.LlmStreamChunk.done("s", "a", "m", com.llmate.model.LlmUsage.of(1, 1))));
         var store = new ResponseStore(new com.llmate.store.InMemorySharedStore());
         MockMvc m = MockMvcBuilders.standaloneSetup(new OpenAiResponsesController(f.gateway(), store, new ConversationStore()))
                 .setControllerAdvice(new OpenAiExceptionHandler()).build();
@@ -715,6 +717,67 @@ class OpenAiResponsesControllerTest {
         assertThat(body).contains("event:response.created").contains("event:response.output_text.delta")
                 .contains("event:response.completed").contains("bg answer");
         assertThat(body.indexOf("response.queued")).isLessThan(body.indexOf("response.created"));
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void backgroundStreamStoresItsEventsWhileTheRunIsStillGoing() throws Exception {
+        var sink = reactor.core.publisher.Sinks.many().unicast().<com.llmate.model.LlmStreamChunk>onBackpressureBuffer();
+        var f = RouterTestSupportAccess.scriptedStream("a", () -> sink.asFlux());
+        var store = new ResponseStore(new com.llmate.store.InMemorySharedStore());
+        var controller = new OpenAiResponsesController(f.gateway(), store, new ConversationStore());
+        var entity = controller.responses(new java.util.LinkedHashMap<>(java.util.Map.of("model", "a/m", "input", "hi",
+                "background", true, "stream", true)), java.util.Map.of()).block();
+        var queued = ((reactor.core.publisher.Flux<org.springframework.http.codec.ServerSentEvent<String>>) entity.getBody()).blockFirst();
+        assertThat((Integer) com.jayway.jsonpath.JsonPath.read(queued.data(), "$.sequence_number")).isEqualTo(0);
+        String id = com.jayway.jsonpath.JsonPath.read(queued.data(), "$.response.id");
+
+        sink.tryEmitNext(com.llmate.model.LlmStreamChunk.token("s", "a", "m", "Hel"));
+        List<ResponseStore.Event> events = List.of();
+        for (int i = 0; i < 100 && events.stream().noneMatch(e -> e.event().equals("response.output_text.delta")); i++) {
+            Thread.sleep(50);
+            events = store.events(id);
+        }
+        // the delta is stored while the run is not over: the response is still queued
+        assertThat(events.stream().map(ResponseStore.Event::event)).contains("response.created", "response.output_text.delta")
+                .doesNotContain("response.completed");
+        assertThat(store.load(id).orElseThrow().response().get("status")).isEqualTo("queued");
+        assertThat((Integer) com.jayway.jsonpath.JsonPath.read(events.get(0).data(), "$.sequence_number")).isEqualTo(1);
+
+        sink.tryEmitNext(com.llmate.model.LlmStreamChunk.token("s", "a", "m", "lo"));
+        sink.tryEmitNext(com.llmate.model.LlmStreamChunk.done("s", "a", "m", com.llmate.model.LlmUsage.of(1, 1)));
+        sink.tryEmitComplete();
+        for (int i = 0; i < 100 && !"completed".equals(store.load(id).orElseThrow().response().get("status")); i++) {
+            Thread.sleep(50);
+        }
+        var entry = store.load(id).orElseThrow().response();
+        assertThat(entry.get("status")).isEqualTo("completed");
+        assertThat(entry.get("background")).isEqualTo(true);
+        events = store.events(id);
+        assertThat(events.get(events.size() - 1).event()).isEqualTo("response.completed");
+        for (int i = 0; i < events.size(); i++) {
+            assertThat((Integer) com.jayway.jsonpath.JsonPath.read(events.get(i).data(), "$.sequence_number")).isEqualTo(i + 1);
+        }
+        assertThat((String) com.jayway.jsonpath.JsonPath.read(events.get(events.size() - 1).data(), "$.response.output[0].content[0].text"))
+                .isEqualTo("Hello");
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void backgroundStreamThatFailsEndsFailedWithItsLastEventStored() throws Exception {
+        var f = RouterTestSupportAccess.scriptedStream("a", () -> reactor.core.publisher.Flux.error(new IllegalStateException("boom")));
+        var store = new ResponseStore(new com.llmate.store.InMemorySharedStore());
+        var controller = new OpenAiResponsesController(f.gateway(), store, new ConversationStore());
+        var entity = controller.responses(new java.util.LinkedHashMap<>(java.util.Map.of("model", "a/m", "input", "hi",
+                "background", true, "stream", true)), java.util.Map.of()).block();
+        var queued = ((reactor.core.publisher.Flux<org.springframework.http.codec.ServerSentEvent<String>>) entity.getBody()).blockFirst();
+        String id = com.jayway.jsonpath.JsonPath.read(queued.data(), "$.response.id");
+        for (int i = 0; i < 100 && "queued".equals(store.load(id).orElseThrow().response().get("status")); i++) {
+            Thread.sleep(50);
+        }
+        assertThat(store.load(id).orElseThrow().response().get("status")).isEqualTo("failed");
+        var events = store.events(id);
+        assertThat(events.get(events.size() - 1).event()).isEqualTo("response.failed");
     }
 
     @Test

@@ -326,6 +326,12 @@ public class LlmateProperties {
         return mcp;
     }
 
+    /** Stored prompt templates of {@code /v1/responses} ({@code llmate.prompts.<id>.<version>=text with {{variable}}}). */
+    private Map<String, Map<String, String>> prompts = new HashMap<>();
+
+    public Map<String, Map<String, String>> getPrompts() { return prompts; }
+    public void setPrompts(Map<String, Map<String, String>> v) { this.prompts = v == null ? new HashMap<>() : v; }
+
     /** MCP servers the gateway can run tools of, for {@code mcp} tools of {@code /v1/responses} ({@code llmate.mcp.*}). LiteLLM: {@code mcp_servers}. */
     public static class McpConfig {
         /** Servers by name; an {@code mcp} tool selects them with {@code server_url: "llmate_mcp[/name]"}. */

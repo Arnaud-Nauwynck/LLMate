@@ -4,7 +4,8 @@
 Checks:
   - handoff: a triage agent hands a weather question to a specialist (blocking run);
   - function tool, blocking: an agent with one function tool calls it and completes with its result;
-  - function tool, streamed: the same, through the Responses stream events (output_item.added/done).
+  - function tool, streamed: the same, through the Responses stream events (output_item.added/done);
+  - sessions: SQLiteSession (replayed items) and OpenAIConversationsSession (LLMate /v1/conversations).
 
 Note on the fake upstream: tools/openai-fake-upstream.py answers a tool call only on requests with
 no tool message yet. The SDK's handoff output is a tool message, so the specialist's own request
@@ -119,10 +120,26 @@ async def check_function_tool_streamed():
                  f"missing={missing}" if missing else f"saw {len(event_types)} event types")
 
 
+async def check_sessions():
+    from agents import OpenAIConversationsSession, SQLiteSession
+    agent = Agent(name="Chat", instructions="Answer briefly.", model=OpenAIResponsesModel(model=MODEL, openai_client=client))
+    local = SQLiteSession("smoke-local")  # in-memory: the history is replayed as input items on each turn
+    for text in ("first", "second"):
+        r = await Runner.run(agent, text, session=local)
+        check_result(f"SQLiteSession turn '{text}'", bool(str(r.final_output or "").strip()), str(r.final_output)[:60])
+    remote = OpenAIConversationsSession(openai_client=client)  # history lives in LLMate's /v1/conversations
+    for text in ("first", "second"):
+        r = await Runner.run(agent, text, session=remote)
+        check_result(f"OpenAIConversationsSession turn '{text}'", bool(str(r.final_output or "").strip()), str(r.final_output)[:60])
+    stored = await remote.get_items()
+    check_result("OpenAIConversationsSession: items stored in LLMate", len(stored) >= 4, f"{len(stored)} items")
+
+
 async def main():
     for name, fn in [("handoff", check_handoff),
                      ("function tool, blocking", check_function_tool_blocking),
-                     ("function tool, streamed", check_function_tool_streamed)]:
+                     ("function tool, streamed", check_function_tool_streamed),
+                     ("sessions", check_sessions)]:
         try:
             await fn()
         except Exception as e:  # noqa: BLE001 - report every failure, keep going

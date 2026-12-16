@@ -89,9 +89,41 @@ public class OpenAiController {
     /** {@code created} of every model: LiteLLM's constant {@code DEFAULT_MODEL_CREATED_AT_TIME} (a stable value, not the startup time). */
     static final long MODEL_CREATED = 1677610602L;
 
+    /** Where {@code store=true} completions are kept; null (not wired, as in unit tests) means nothing is stored. */
+    private ChatCompletionStore completions;
+
     public OpenAiController(LlmGateway gateway, LlmateProperties props) {
         this.gateway = gateway;
         this.props = props;
+    }
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    public void setCompletionStore(ChatCompletionStore completions) {
+        this.completions = completions;
+    }
+
+    /** Keeps a non-streamed completion and its request messages when the request said {@code store=true}. */
+    private void storeCompletion(Map<String, Object> body, Map<String, Object> out) {
+        if (completions == null || !Boolean.TRUE.equals(body.get("store")) || !(out.get("id") instanceof String id)) {
+            return;
+        }
+        List<Map<String, Object>> messages = new ArrayList<>();
+        if (body.get("messages") instanceof List<?> ms) {
+            for (Object o : ms) {
+                if (o instanceof Map<?, ?> m) {
+                    Map<String, Object> copy = new LinkedHashMap<>();
+                    m.forEach((k, v) -> copy.put(String.valueOf(k), v));
+                    copy.putIfAbsent("id", id + "-" + messages.size());
+                    messages.add(copy);
+                }
+            }
+        }
+        Map<String, Object> completion = new LinkedHashMap<>(out);
+        completion.remove("moderation");
+        if (body.get("metadata") instanceof Map<?, ?> md) {
+            completion.put("metadata", new LinkedHashMap<>(md));
+        }
+        completions.save(id, new ChatCompletionStore.Entry(completion, messages));
     }
 
     // ── chat completions ─────────────────────────────────────────────
@@ -114,6 +146,7 @@ public class OpenAiController {
                 if (moderation != null) {
                     out.put("moderation", chatModeration(moderation, req, r, this::moderate));
                 }
+                storeCompletion(body, out);
                 return withRateLimit(ResponseEntity.ok(), gateway, r.getServedBy()).contentType(MediaType.APPLICATION_JSON)
                         .<Object>body(out);
             }).subscribeOn(reactor.core.scheduler.Schedulers.boundedElastic());

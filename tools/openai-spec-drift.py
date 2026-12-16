@@ -9,12 +9,19 @@ Properties with no match are printed as gaps, so a spec update shows new fields.
 Matching is textual: a field counts as handled when the quoted name appears anywhere in the package.
 That is a heuristic; it does not prove the field is behaviourally honoured.
 
+It also checks the enum values of those request properties (same textual match, informational only:
+they do not count toward --strict), and lists the operations (METHOD path) of all specs.
+
+With --baseline DIR (an older copy of the spec root, same layout), it prints what a spec refresh
+added or removed: request properties per schema, and operations across all specs.
+
 Exits 0 always (informational report). Use --strict to exit 1 when any gap is found.
 
 Usage:
-    python3 -I tools/openai-spec-drift.py [--strict] [--spec-root DIR] [--source-dir DIR]
+    python3 -I tools/openai-spec-drift.py [--strict] [--spec-root DIR] [--source-dir DIR] [--baseline DIR]
 """
 import argparse
+import glob
 import json
 import os
 import re
@@ -67,6 +74,44 @@ def _collect(schemas, node, seen):
     return props
 
 
+def collect_enum_values(schemas, node, seen=None):
+    """Return the string enum values reachable from `node` (following $ref, combinators and properties)."""
+    if seen is None:
+        seen = set()
+    out = set()
+    if not isinstance(node, dict):
+        return out
+    ref = node.get("$ref")
+    if isinstance(ref, str) and ref.startswith(REF_PREFIX):
+        name = ref[len(REF_PREFIX):]
+        if name not in seen and name in schemas:
+            seen.add(name)
+            out |= collect_enum_values(schemas, schemas[name], seen)
+    out |= {v for v in (node.get("enum") or []) if isinstance(v, str)}
+    for value in (node.get("properties") or {}).values():
+        out |= collect_enum_values(schemas, value, seen)
+    for comb in COMBINATORS:
+        for sub in node.get(comb, []) or []:
+            out |= collect_enum_values(schemas, sub, seen)
+    return out
+
+
+HTTP_METHODS = ("get", "post", "put", "patch", "delete")
+
+
+def load_operations(spec_root):
+    """Return the set of 'METHOD /path' over every openapi.json under spec_root."""
+    ops = set()
+    for spec_path in glob.glob(os.path.join(spec_root, "*", "openapi.json")):
+        with open(spec_path, encoding="utf-8") as f:
+            paths = json.load(f).get("paths", {})
+        for path, item in paths.items():
+            for method in item:
+                if method in HTTP_METHODS:
+                    ops.add(f"{method.upper()} {path}")
+    return ops
+
+
 def read_sources(source_dir):
     """Concatenate every .java file under source_dir, keyed by path."""
     texts = {}
@@ -89,6 +134,7 @@ def main(argv=None):
     parser.add_argument("--strict", action="store_true", help="exit 1 when any gap is found")
     parser.add_argument("--spec-root", default=os.path.join(REPO_ROOT, "_arnaud", "OpenAI-apis", "apis"))
     parser.add_argument("--source-dir", default=os.path.join(REPO_ROOT, "src", "main", "java", "com", "llmate", "openai"))
+    parser.add_argument("--baseline", help="older spec root to diff against (reports added/removed)")
     args = parser.parse_args(argv)
 
     sources = read_sources(args.source_dir)
@@ -115,8 +161,49 @@ def main(argv=None):
         for p in gaps:
             print(f"  - {p}")
 
+        enums = sorted(collect_enum_values(schemas, schemas[schema_name]))
+        # Informational only: most enum values are model ids or data, not code strings, so they do not count toward --strict.
+        enum_gaps = [v for v in enums if not is_handled(v, sources)]
+        print(f"[{schema_name}] {len(enums)} enum values, {len(enum_gaps)} not found in the openai/ package (not counted)")
+        for v in enum_gaps:
+            print(f"  - enum {v}")
+
+    if args.baseline:
+        print_refresh_diff(args.baseline, args.spec_root)
+
     print(f"\ntotal gaps: {total_gaps}")
     return 1 if (args.strict and total_gaps) else 0
+
+
+def print_refresh_diff(baseline_root, current_root):
+    """Print request properties and operations added or removed between two spec roots."""
+    print("\n== spec refresh: request properties (baseline -> current) ==")
+    changed = False
+    for spec_dir, schema_name in REQUEST_SCHEMAS:
+        old_path = os.path.join(baseline_root, spec_dir, "openapi.json")
+        new_path = os.path.join(current_root, spec_dir, "openapi.json")
+        if not (os.path.isfile(old_path) and os.path.isfile(new_path)):
+            continue
+        old = collect_properties(load_schemas(old_path), schema_name)
+        new = collect_properties(load_schemas(new_path), schema_name)
+        for p in sorted(new - old):
+            print(f"  + {schema_name}.{p}")
+            changed = True
+        for p in sorted(old - new):
+            print(f"  - {schema_name}.{p}")
+            changed = True
+    if not changed:
+        print("  (none)")
+
+    print("== spec refresh: operations (baseline -> current) ==")
+    old_ops = load_operations(baseline_root)
+    new_ops = load_operations(current_root)
+    for op in sorted(new_ops - old_ops):
+        print(f"  + {op}")
+    for op in sorted(old_ops - new_ops):
+        print(f"  - {op}")
+    if old_ops == new_ops:
+        print("  (none)")
 
 
 if __name__ == "__main__":

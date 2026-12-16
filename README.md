@@ -151,6 +151,11 @@ Expected output:
 
 ## API Reference
 
+> **Status of the native `/api/v1` API: frozen (legacy).** It is kept working for existing
+> clients but receives no new features. New capabilities are added only to the
+> OpenAI-compatible surface under `/v1` (see `OpenAiController`), which is the recommended
+> integration path. The `/api/v1` routes are unchanged.
+
 ### POST /api/v1/chat — Blocking Chat
 
 ```bash
@@ -205,6 +210,8 @@ curl -X POST http://localhost:8080/api/v1/embed \
   -d '{"provider":"openai","model":"text-embedding-3-small","inputs":["Hello world"]}'
 ```
 
+Limits: `inputs` is a list of strings only. `dimensions`, `encoding_format` and token-array inputs are not accepted here; use the OpenAI-compatible `/v1/embeddings` for those.
+
 ### POST /api/v1/images/generate — Image Generation
 
 ```bash
@@ -221,6 +228,8 @@ curl -X POST http://localhost:8080/api/v1/audio/tts \
   -d '{"provider":"openai","input":"Hello from LLMate","voice":"alloy"}' \
   --output speech.mp3
 ```
+
+Limits: there is no `instructions` field and no streamed audio here. Use the OpenAI-compatible `/v1/audio/speech` for those.
 
 ### POST /api/v1/audio/transcriptions — Speech-to-Text
 
@@ -240,6 +249,8 @@ curl -X POST http://localhost:8080/api/v1/moderation \
   -H "Content-Type: application/json" \
   -d '{"provider":"openai","input":"some text to check"}'
 ```
+
+Limits: `input` is a single string and images are not accepted. Use the OpenAI-compatible `/v1/moderations` for multimodal input.
 
 ### POST /api/v1/rag/ingest — Document Ingestion (RAG)
 

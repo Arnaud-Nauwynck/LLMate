@@ -30,6 +30,8 @@ public class ChatResponseDto {
     private int retries;
     /** Cost of the call (null when the serving model is unpriced). */
     private Double cost;
+    /** Why generation stopped (e.g. "stop", "length", "tool_calls"), from the first choice; null when unknown. */
+    private String finishReason;
     /** Routing outcome; present only when asked ({@code providerOptions.include_routing=true} or {@code llmate.routing.expose-decision}). */
     @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
     private java.util.Map<String, Object> routing;
@@ -74,7 +76,8 @@ public class ChatResponseDto {
                 r.getId(), r.getProvider(), r.getModel(),
                 r.firstContent(),
                 choices, usage, r.getCreatedAt(),
-                r.getServedBy(), r.getFallbackDepth(), r.getRetries(), r.getCost(), null);
+                r.getServedBy(), r.getFallbackDepth(), r.getRetries(), r.getCost(),
+                r.getChoices().isEmpty() ? null : r.getChoices().get(0).getFinishReason(), null);
     }
 
     @Data

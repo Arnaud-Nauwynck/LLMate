@@ -37,6 +37,9 @@ import java.util.Map;
  * │ GET /actuator/prometheus Prometheus metrics │
  * │ GET /actuator/metrics Spring metrics explorer │
  * └─────────────────────────────────────────────────────────────────────┘
+ *
+ * <p><b>Legacy / frozen:</b> this native API receives no new features. New OpenAI-shaped
+ * capabilities belong in the {@code /v1} surface ({@code OpenAiController}).
  */
 @RestController
 @RequestMapping("/api/v1")

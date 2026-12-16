@@ -115,6 +115,13 @@ class LlmControllerRoutingTest {
     }
 
     @Test
+    void chatBodyCarriesTheFinishReasonOfTheFirstChoice() throws Exception {
+        var f = RouterTestSupportAccess.scripted("a", "hello");
+        mvc(f).perform(post("/api/v1/chat").contentType(MediaType.APPLICATION_JSON).content(CHAT))
+                .andExpect(jsonPath("$.finishReason").value("stop"));
+    }
+
+    @Test
     void cacheHitIsReportedInHeadersAndRoutingObject() throws Exception {
         var f = RouterTestSupportAccess.scriptedCached("a", "hello");
         String asked = "{\"provider\":\"a\",\"model\":\"m\",\"providerOptions\":{\"include_routing\":true},"

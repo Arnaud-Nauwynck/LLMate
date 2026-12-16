@@ -166,6 +166,8 @@ public abstract class OpenAiCompatibleProviderAdapter implements LlmProviderAdap
                           : com.llmate.provider.OpenAiChatSupport.toolCalls(chunk.getResult().getOutput()))
                   .reasoningDelta(chunk.getResult() == null ? null
                           : com.llmate.provider.OpenAiChatSupport.reasoningText(chunk.getResult().getOutput()))
+                  .refusalDelta(chunk.getResult() == null ? null
+                          : com.llmate.provider.OpenAiChatSupport.refusal(chunk.getResult().getOutput()))
                   .build();
         })
         .onErrorMap(this::mapException);

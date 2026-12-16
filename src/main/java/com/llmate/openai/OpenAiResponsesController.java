@@ -104,7 +104,8 @@ public class OpenAiResponsesController {
                 Flux<ServerSentEvent<String>> events = Flux.concat(
                         Flux.just(ev(new int[] {0}, "response.queued", Map.of("response", echoed))),
                         resume(String.valueOf(resp.get("id")), -1));
-                return ResponseEntity.ok().contentType(MediaType.TEXT_EVENT_STREAM).<Object>body(events);
+                return ResponseEntity.ok().contentType(MediaType.TEXT_EVENT_STREAM)
+                        .<Object>body(OpenAiController.withObfuscation(events, body));
             });
         }
         String convId = conversationId(body);
@@ -153,7 +154,7 @@ public class OpenAiResponsesController {
                 return Mono.fromCallable(() -> mcpSetup(body, chatBody))
                         .subscribeOn(reactor.core.scheduler.Schedulers.boundedElastic())
                         .map(setup -> ResponseEntity.ok().contentType(MediaType.TEXT_EVENT_STREAM).<Object>body(
-                                mcpStream(setup, body, chatBody, headers, respId, saver, decisions)));
+                                OpenAiController.withObfuscation(mcpStream(setup, body, chatBody, headers, respId, saver, decisions), body)));
             }
             return Mono.fromCallable(() -> mcpLoop(body, chatBody, headers, respId, saver, decisions))
                     .subscribeOn(reactor.core.scheduler.Schedulers.boundedElastic());
@@ -169,7 +170,7 @@ public class OpenAiResponsesController {
             }
             if (stream) {
                 return Mono.just(ResponseEntity.ok().contentType(MediaType.TEXT_EVENT_STREAM).<Object>body(
-                        fileSearchStream(body, chatBody, req, headers, respId, saver)));
+                        OpenAiController.withObfuscation(fileSearchStream(body, chatBody, req, headers, respId, saver), body)));
             }
             return Mono.fromCallable(() -> fileSearch(body, chatBody, req, headers, respId, saver))
                     .subscribeOn(reactor.core.scheduler.Schedulers.boundedElastic());
@@ -1253,6 +1254,7 @@ public class OpenAiResponsesController {
     public ResponseEntity<Object> get(@PathVariable String id,
             @RequestParam(required = false) Boolean stream,
             @RequestParam(name = "starting_after", required = false) Long startingAfter,
+            @RequestParam(name = "include_obfuscation", required = false) Boolean includeObfuscation,
             jakarta.servlet.http.HttpServletRequest http) {
         var up = upstream("GET", id, null, http.getQueryString());
         if (up.isPresent()) {
@@ -1263,8 +1265,10 @@ public class OpenAiResponsesController {
         OpenAiConversationsController.checkInclude(http);
         ResponseStore.Entry e = entry(id);
         if (Boolean.TRUE.equals(stream)) {
+            Map<String, Object> opts = includeObfuscation == null ? Map.of()
+                    : Map.of("stream_options", Map.of("include_obfuscation", includeObfuscation));
             return ResponseEntity.ok().contentType(MediaType.TEXT_EVENT_STREAM)
-                    .<Object>body(resume(id, startingAfter == null ? -1 : startingAfter));
+                    .<Object>body(OpenAiController.withObfuscation(resume(id, startingAfter == null ? -1 : startingAfter), opts));
         }
         return ResponseEntity.ok(e.response());
     }
@@ -2630,6 +2634,26 @@ public class OpenAiResponsesController {
         java.util.TreeMap<Integer, Map<String, Object>> done = new java.util.TreeMap<>();
         Set<String> custom = customToolNames(req);
         String[] finish = {null};
+        // the message item is opened by a text or a refusal delta; the text part (started) and the refusal part are separate
+        boolean[] itemOpen = {false};
+        boolean[] refusalOpen = {false};
+        int[] refusalCi = {0};
+        StringBuilder refusal = new StringBuilder();
+        java.util.function.Consumer<List<ServerSentEvent<String>>> openItem = o -> {
+            if (!itemOpen[0]) {
+                itemOpen[0] = true;
+                msgIdx[0] = nextIdx[0]++;
+                o.add(ev(seq, "response.output_item.added", Map.of("output_index", msgIdx[0], "item", messageItem(msgId, "", "in_progress"))));
+            }
+        };
+        java.util.function.Consumer<List<ServerSentEvent<String>>> openText = o -> {
+            openItem.accept(o);
+            if (!started[0]) {
+                started[0] = true;
+                o.add(ev(seq, "response.content_part.added", fields("item_id", msgId, "output_index", msgIdx[0], "content_index", 0,
+                        "part", textPart(""))));
+            }
+        };
 
         Flux<ServerSentEvent<String>> head = Flux.defer(() -> Flux.just(
                 ev(seq, "response.created", Map.of("response", response(req, respId, model[0], created, "in_progress", null, List.of(), null))),
@@ -2657,19 +2681,30 @@ public class OpenAiResponsesController {
                 out.add(ev(seq, "response.reasoning_text.delta", fields("item_id", reasoningId[0],
                         "output_index", reasoningIdx[0], "content_index", 0, "delta", r)));
             }
+            String rf = c.getRefusalDelta();
+            if (rf != null && !rf.isEmpty()) {
+                if (reasoningOpen[0]) {
+                    done.put(reasoningIdx[0], closeReasoning(out, seq, reasoningId[0], reasoningIdx[0], reasoning.toString()));
+                    reasoningOpen[0] = false;
+                }
+                openItem.accept(out);
+                if (!refusalOpen[0]) {
+                    refusalOpen[0] = true;
+                    refusalCi[0] = started[0] ? 1 : 0;
+                    out.add(ev(seq, "response.content_part.added", fields("item_id", msgId, "output_index", msgIdx[0],
+                            "content_index", refusalCi[0], "part", refusalPart(""))));
+                }
+                refusal.append(rf);
+                out.add(ev(seq, "response.refusal.delta", fields("item_id", msgId, "output_index", msgIdx[0],
+                        "content_index", refusalCi[0], "delta", rf)));
+            }
             String d = c.getDeltaContent();
             if (d != null && !d.isEmpty()) {
                 if (reasoningOpen[0]) {
                     done.put(reasoningIdx[0], closeReasoning(out, seq, reasoningId[0], reasoningIdx[0], reasoning.toString()));
                     reasoningOpen[0] = false;
                 }
-                if (!started[0]) {
-                    started[0] = true;
-                    msgIdx[0] = nextIdx[0]++;
-                    out.add(ev(seq, "response.output_item.added", Map.of("output_index", msgIdx[0], "item", messageItem(msgId, "", "in_progress"))));
-                    out.add(ev(seq, "response.content_part.added", fields("item_id", msgId, "output_index", msgIdx[0], "content_index", 0,
-                            "part", textPart(""))));
-                }
+                openText.accept(out);
                 text.append(d);
                 out.add(ev(seq, "response.output_text.delta", fields("item_id", msgId, "output_index", msgIdx[0], "content_index", 0, "delta", d)));
             }
@@ -2680,13 +2715,7 @@ public class OpenAiResponsesController {
                     reasoningOpen[0] = false;
                 }
                 for (Map<String, Object> a : converted) {
-                    if (!started[0]) {
-                        started[0] = true;
-                        msgIdx[0] = nextIdx[0]++;
-                        out.add(ev(seq, "response.output_item.added", Map.of("output_index", msgIdx[0], "item", messageItem(msgId, "", "in_progress"))));
-                        out.add(ev(seq, "response.content_part.added", fields("item_id", msgId, "output_index", msgIdx[0], "content_index", 0,
-                                "part", textPart(""))));
-                    }
+                    openText.accept(out);
                     annots.add(a);
                     out.add(ev(seq, "response.output_text.annotation.added", fields("item_id", msgId, "output_index", msgIdx[0],
                             "content_index", 0, "annotation_index", annots.size() - 1, "annotation", a)));
@@ -2701,33 +2730,35 @@ public class OpenAiResponsesController {
                     reasoningOpen[0] = false;
                 }
                 for (Map<String, Object> cit : citations) {
-                    if (!started[0]) {
-                        started[0] = true;
-                        msgIdx[0] = nextIdx[0]++;
-                        out.add(ev(seq, "response.output_item.added", Map.of("output_index", msgIdx[0], "item", messageItem(msgId, "", "in_progress"))));
-                        out.add(ev(seq, "response.content_part.added", fields("item_id", msgId, "output_index", msgIdx[0], "content_index", 0,
-                                "part", textPart(""))));
-                    }
+                    openText.accept(out);
                     Map<String, Object> a = new LinkedHashMap<>(cit);
                     a.put("index", text.length());
                     annots.add(a);
                     out.add(ev(seq, "response.output_text.annotation.added", fields("item_id", msgId, "output_index", msgIdx[0],
                             "content_index", 0, "annotation_index", annots.size() - 1, "annotation", a)));
                 }
-                if (started[0]) {
-                    String full = text.toString();
-                    Map<String, Object> part = textPart(full);
-                    if (!annots.isEmpty()) {
-                        part.put("annotations", annots);
+                if (itemOpen[0]) {
+                    List<Object> parts = new ArrayList<>();
+                    if (started[0]) {
+                        String full = text.toString();
+                        Map<String, Object> part = textPart(full);
+                        if (!annots.isEmpty()) {
+                            part.put("annotations", annots);
+                        }
+                        out.add(ev(seq, "response.output_text.done", fields("item_id", msgId, "output_index", msgIdx[0], "content_index", 0, "text", full)));
+                        out.add(ev(seq, "response.content_part.done", fields("item_id", msgId, "output_index", msgIdx[0], "content_index", 0, "part", part)));
+                        parts.add(part);
                     }
-                    out.add(ev(seq, "response.output_text.done", fields("item_id", msgId, "output_index", msgIdx[0], "content_index", 0, "text", full)));
-                    out.add(ev(seq, "response.content_part.done", fields("item_id", msgId, "output_index", msgIdx[0], "content_index", 0, "part", part)));
-                    Map<String, Object> item = messageItem(msgId, full, "completed");
-                    if (!annots.isEmpty()) {
-                        @SuppressWarnings("unchecked")
-                        Map<String, Object> first = (Map<String, Object>) ((List<Object>) item.get("content")).get(0);
-                        first.put("annotations", annots);
+                    if (refusalOpen[0]) {
+                        Map<String, Object> rp = refusalPart(refusal.toString());
+                        out.add(ev(seq, "response.refusal.done", fields("item_id", msgId, "output_index", msgIdx[0],
+                                "content_index", refusalCi[0], "refusal", refusal.toString())));
+                        out.add(ev(seq, "response.content_part.done", fields("item_id", msgId, "output_index", msgIdx[0],
+                                "content_index", refusalCi[0], "part", rp)));
+                        parts.add(rp);
                     }
+                    Map<String, Object> item = messageItem(msgId, "", "completed");
+                    item.put("content", parts);
                     out.add(ev(seq, "response.output_item.done", Map.of("output_index", msgIdx[0], "item", item)));
                     done.put(msgIdx[0], item);
                 }

@@ -551,7 +551,11 @@ public class OpenAiController {
         return m;
     }
 
-    /** Chat fields with no internal counterpart: forwarded as provider options (adapters that know them use them). */
+    /**
+     * Chat fields with no internal counterpart: forwarded as provider options (adapters that know them use them).
+     * {@code prompt_cache_options} is accepted here but not copied upstream by the OpenAI wire mapper: documented as ignored,
+     * as on /responses.
+     */
     private static final List<String> PASSTHROUGH = List.of("frequency_penalty", "presence_penalty", "logit_bias",
             "logprobs", "top_logprobs", "parallel_tool_calls", "service_tier", "verbosity", "prompt_cache_key",
             "prompt_cache_retention", "prompt_cache_options", "safety_identifier", "metadata", "store", "web_search_options", "prediction",
@@ -584,6 +588,10 @@ public class OpenAiController {
         Object nObj = b.get("n");
         if (nObj instanceof Number n && n.intValue() > 1 && Boolean.TRUE.equals(b.get("stream"))) {
             throw new OpenAiBadRequest("n > 1 is not supported with stream", "n", "unsupported_parameter");
+        }
+        if (b.get("personality") != null) {
+            // a model-owned style preset changes the answer; as on /responses, reject rather than drop it silently
+            throw new OpenAiBadRequest("'personality' is not supported on chat completions", "personality", "unsupported_parameter");
         }
         if (!(b.get("messages") instanceof List<?> raw) || raw.isEmpty()) {
             throw new OpenAiBadRequest("'messages' is a required property", "messages", "missing_required_parameter");

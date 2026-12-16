@@ -259,6 +259,7 @@ public final class OpenAiWireMapper {
                 .usage(usage)
                 .toolCalls(toolCalls(list(delta.get("tool_calls"))))
                 .reasoningDelta(delta.get("reasoning_content") instanceof String rc && !rc.isEmpty() ? rc : null)
+                .refusalDelta(delta.get("refusal") instanceof String rf && !rf.isEmpty() ? rf : null)
                 .audioDelta(delta.get("audio") instanceof Map<?, ?> a && !a.isEmpty() ? map(a) : null)
                 .annotations(annotationsOf(delta.get("annotations")))
                 .build();

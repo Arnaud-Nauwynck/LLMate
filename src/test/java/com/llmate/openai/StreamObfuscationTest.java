@@ -58,4 +58,17 @@ class StreamObfuscationTest {
         assertThat(StreamObfuscation.enabled(Map.of("stream_options", Map.of("include_obfuscation", true)))).isTrue();
         assertThat(StreamObfuscation.enabled(Map.of("stream_options", Map.of("include_obfuscation", false)))).isFalse();
     }
+
+    @Test
+    void withObfuscationPadsDeltasOnlyWhenEnabled() {
+        var delta = responses("response.function_call_arguments.delta", "{\"type\":\"response.function_call_arguments.delta\"}");
+
+        var padded = OpenAiController.withObfuscation(reactor.core.publisher.Flux.just(delta), Map.of()).collectList().block();
+        assertThat(padded).hasSize(1);
+        assertThat(padded.get(0).data()).contains("\"obfuscation\"");
+
+        var plain = OpenAiController.withObfuscation(reactor.core.publisher.Flux.just(delta),
+                Map.of("stream_options", Map.of("include_obfuscation", false))).collectList().block();
+        assertThat(plain.get(0).data()).doesNotContain("obfuscation");
+    }
 }

@@ -192,4 +192,86 @@ class OpenAiConversationsTest {
         m.perform(post("/v1/conversations/" + id + "/items").contentType(J).content(twentyOne))
                 .andExpect(status().isBadRequest()).andExpect(jsonPath("$.error.type").value("invalid_request_error"));
     }
+
+    /** The 27 {@code ConversationItem} types of the spec (discriminator {@code type}). */
+    private static final java.util.List<String> SPEC_ITEM_TYPES = java.util.List.of("message", "function_call",
+            "function_call_output", "file_search_call", "web_search_call", "image_generation_call", "computer_call",
+            "computer_call_output", "tool_search_call", "tool_search_output", "additional_tools", "configuration_update",
+            "reasoning", "program", "program_output", "compaction", "code_interpreter_call", "shell_call",
+            "shell_call_output", "apply_patch_call", "apply_patch_call_output", "mcp_list_tools", "mcp_approval_request",
+            "mcp_approval_response", "mcp_call", "custom_tool_call", "custom_tool_call_output");
+
+    @Test
+    void everySpecItemTypeIsStoredAndReturnedVerbatimAndReplayDoesNotFail() throws Exception {
+        assertThat(SPEC_ITEM_TYPES).hasSize(27).doesNotHaveDuplicates();
+        var f = RouterTestSupportAccess.scripted("a", "hello");
+        var conversations = new ConversationStore();
+        MockMvc m = MockMvcBuilders.standaloneSetup(
+                        new OpenAiConversationsController(conversations),
+                        new OpenAiResponsesController(f.gateway(), new ResponseStore(), conversations))
+                .setControllerAdvice(new OpenAiExceptionHandler()).build();
+        var mapper = new com.fasterxml.jackson.databind.ObjectMapper();
+
+        // one item per type, with an explicit id and a probe field that must come back untouched
+        java.util.List<java.util.Map<String, Object>> sent = new java.util.ArrayList<>();
+        for (String type : SPEC_ITEM_TYPES) {
+            java.util.Map<String, Object> item = new java.util.LinkedHashMap<>();
+            item.put("type", type);
+            item.put("id", "probe_" + type);
+            switch (type) {
+                case "message" -> {
+                    item.put("role", "user");
+                    item.put("content", java.util.List.of(java.util.Map.of("type", "input_text", "text", "hi")));
+                }
+                case "function_call" -> {
+                    item.put("call_id", "call_1");
+                    item.put("name", "lookup");
+                    item.put("arguments", "{}");
+                }
+                case "function_call_output" -> {
+                    item.put("call_id", "call_1");
+                    item.put("output", "42");
+                }
+                case "custom_tool_call" -> {
+                    item.put("call_id", "call_2");
+                    item.put("name", "patch");
+                    item.put("input", "x");
+                }
+                case "custom_tool_call_output" -> {
+                    item.put("call_id", "call_2");
+                    item.put("output", "ok");
+                }
+                default -> { }
+            }
+            item.put("x_probe", java.util.Map.of("type", type, "n", sent.size()));
+            sent.add(item);
+        }
+        // at most 20 items per request: create with the first 20, add the rest
+        String created = m.perform(post("/v1/conversations").contentType(J)
+                        .content(mapper.writeValueAsString(java.util.Map.of("items", sent.subList(0, 20)))))
+                .andExpect(status().isOk()).andReturn().getResponse().getContentAsString();
+        String id = JsonPath.read(created, "$.id");
+        m.perform(post("/v1/conversations/" + id + "/items").contentType(J)
+                        .content(mapper.writeValueAsString(java.util.Map.of("items", sent.subList(20, 27)))))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.data.length()").value(7));
+
+        // each item comes back, by id, exactly as sent
+        for (var item : sent) {
+            String body = m.perform(get("/v1/conversations/" + id + "/items/" + item.get("id")))
+                    .andExpect(status().isOk()).andReturn().getResponse().getContentAsString();
+            assertThat(mapper.readValue(body, java.util.Map.class)).as("type %s", item.get("type")).isEqualTo(item);
+        }
+        // and the list keeps the insertion order
+        String listed = m.perform(get("/v1/conversations/" + id + "/items").param("order", "asc").param("limit", "100"))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.data.length()").value(27))
+                .andReturn().getResponse().getContentAsString();
+        assertThat(JsonPath.<java.util.List<String>>read(listed, "$.data[*].type")).isEqualTo(SPEC_ITEM_TYPES);
+
+        // a response on that conversation builds its history from them without failing
+        var started = m.perform(post("/v1/responses").contentType(J)
+                .content("{\"model\":\"a/m\",\"conversation\":\"" + id + "\",\"input\":\"again\"}"))
+                .andExpect(request().asyncStarted()).andReturn();
+        m.perform(asyncDispatch(started)).andExpect(status().isOk());
+        assertThat(f.lastRequest().getMessages().getLast().getContent()).isEqualTo("again");
+    }
 }

@@ -201,6 +201,14 @@ class OpenAiControllerTest {
     }
 
     @Test
+    void personalityIsRejectedOnChatCompletions() {
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> OpenAiController.toChatRequest(java.util.Map.of("model", "m",
+                "personality", "friendly",
+                "messages", java.util.List.of(java.util.Map.of("role", "user", "content", "hi"))), java.util.Map.of()))
+                .isInstanceOf(OpenAiController.OpenAiBadRequest.class);
+    }
+
+    @Test
     void promptCacheOptionsIsForwardedAsProviderOption() {
         var req = OpenAiController.toChatRequest(java.util.Map.of("model", "m",
                 "prompt_cache_options", java.util.Map.of("retention", "24h"),

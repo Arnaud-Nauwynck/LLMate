@@ -155,6 +155,9 @@ Expected output:
 > clients but receives no new features. New capabilities are added only to the
 > OpenAI-compatible surface under `/v1` (see `OpenAiController`), which is the recommended
 > integration path. The `/api/v1` routes are unchanged.
+>
+> The native API has no Responses, Conversations, translations or image-edit endpoints;
+> those exist only under `/v1`. Its speech-to-text is `/api/v1/audio/transcriptions` only, with no translations.
 
 ### POST /api/v1/chat — Blocking Chat
 

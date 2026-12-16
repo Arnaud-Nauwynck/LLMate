@@ -47,6 +47,11 @@ public class OpenAiPassthroughController {
     @RequestMapping("/**")
     public ResponseEntity<byte[]> forward(HttpServletRequest req, jakarta.servlet.http.HttpServletResponse http) throws IOException {
         boolean wantStream = false;
+        // DELETE /v1/models/{model} names the model in the path and carries no body: refuse it in OpenAI shape rather than
+        // report a missing 'model' (LLMate_work-2vi.3). LLMate does not forward model deletion to providers.
+        if ("DELETE".equals(req.getMethod()) && req.getRequestURI().matches(".*/v1/models/.+")) {
+            throw new OpenAiController.OpenAiForbidden("You are not allowed to delete this model through LLMate.", "model");
+        }
         String path = req.getRequestURI().substring(req.getRequestURI().indexOf("/v1/") + 3);
         String contentType = req.getContentType();
         boolean multipart = contentType != null && contentType.toLowerCase().startsWith("multipart/");

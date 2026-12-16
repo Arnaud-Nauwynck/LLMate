@@ -40,6 +40,6 @@ public class GoogleGenAiProviderAdapter extends OpenAiCompatibleProviderAdapter 
 
   @Override
   public Set<LlmCapability> capabilities() {
-    return Set.of(LlmCapability.CHAT, LlmCapability.STREAMING, LlmCapability.VISION, LlmCapability.JSON_MODE);
+    return Set.of(LlmCapability.CHAT, LlmCapability.STREAMING, LlmCapability.TOOL_CALLING, LlmCapability.VISION, LlmCapability.JSON_MODE);
   }
 }

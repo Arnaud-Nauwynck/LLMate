@@ -196,6 +196,32 @@ public final class OpenAiAudioTranslator {
         return out.toByteArray();
     }
 
+    /**
+     * Text to speech ({@code /audio/speech}): the voice goes as given (compatible servers have their own voice names),
+     * {@code instructions} and {@code speed} only when set. The answer is the audio itself.
+     */
+    public com.llmate.model.LlmTtsResponse speech(com.llmate.model.LlmTtsRequest r, String defaultModel) {
+        String model = r.getModel() != null ? r.getModel() : defaultModel;
+        java.util.Map<String, Object> body = new java.util.LinkedHashMap<>();
+        body.put("model", model);
+        body.put("input", r.getInput());
+        body.put("voice", r.getVoice());
+        String format = r.getResponseFormat() != null ? r.getResponseFormat() : "mp3";
+        body.put("response_format", format);
+        if (r.getSpeed() != null) {
+            body.put("speed", r.getSpeed());
+        }
+        if (r.getInstructions() != null) {
+            body.put("instructions", r.getInstructions());
+        }
+        try {
+            byte[] audio = postRaw("/audio/speech", "application/json", JSON.writeValueAsBytes(body));
+            return new com.llmate.model.LlmTtsResponse(provider, model, audio, format);
+        } catch (com.fasterxml.jackson.core.JsonProcessingException e) {
+            throw new LlmProviderException(provider, "cannot build the speech request: " + e.getMessage(), e);
+        }
+    }
+
     /** POSTs a multipart body to {@code path} (under {@code /v1}, or the Azure deployment) and returns the answer body. */
     private String post(String path, String boundary, byte[] body) {
         return postBytes(path, "multipart/form-data; boundary=" + boundary, body);
@@ -203,6 +229,11 @@ public final class OpenAiAudioTranslator {
 
     /** POSTs {@code body} with {@code contentType} to {@code path} (under {@code /v1}, or the Azure deployment). */
     private String postBytes(String path, String contentType, byte[] body) {
+        return new String(postRaw(path, contentType, body), StandardCharsets.UTF_8);
+    }
+
+    /** As {@link #postBytes}, the answer body kept as bytes (audio). */
+    private byte[] postRaw(String path, String contentType, byte[] body) {
         URI uri = azureDeployment == null ? URI.create(baseUrl + path)
                 : URI.create(azureRoot + "/openai/deployments/" + azureDeployment + path + "?api-version=" + azureApiVersion);
         HttpRequest.Builder b = HttpRequest.newBuilder(uri)
@@ -220,9 +251,9 @@ public final class OpenAiAudioTranslator {
         if (timeout != null) {
             b.timeout(timeout);
         }
-        HttpResponse<String> res;
+        HttpResponse<byte[]> res;
         try {
-            res = http.send(b.build(), HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+            res = http.send(b.build(), HttpResponse.BodyHandlers.ofByteArray());
         } catch (IOException e) {
             throw new LlmProviderException(provider, "audio request failed: " + e.getMessage(), e);
         } catch (InterruptedException e) {
@@ -230,7 +261,7 @@ public final class OpenAiAudioTranslator {
             throw new LlmProviderException(provider, "audio request interrupted", e);
         }
         if (res.statusCode() / 100 != 2) {
-            throw httpError(res.statusCode(), res.headers().allValues("retry-after"), res.body());
+            throw httpError(res.statusCode(), res.headers().allValues("retry-after"), new String(res.body(), StandardCharsets.UTF_8));
         }
         return res.body();
     }

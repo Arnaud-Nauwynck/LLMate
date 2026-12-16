@@ -192,7 +192,7 @@ public class GenericOpenAiCompatibleAdapter extends OpenAiCompatibleProviderAdap
   @Override
   public Set<LlmCapability> capabilities() {
     var caps = new java.util.HashSet<>(Set.of(LlmCapability.CHAT, LlmCapability.STREAMING, LlmCapability.EMBEDDINGS,
-        LlmCapability.AUDIO_TRANSCRIPTION));
+        LlmCapability.AUDIO_TRANSCRIPTION, LlmCapability.AUDIO_TTS));
     if (imageModel != null) {
       caps.add(LlmCapability.IMAGE_GENERATION);
     }
@@ -226,6 +226,18 @@ public class GenericOpenAiCompatibleAdapter extends OpenAiCompatibleProviderAdap
   private com.llmate.model.LlmTranscriptionResponse audioCall(java.util.function.Supplier<com.llmate.model.LlmTranscriptionResponse> call) {
     try {
       return call.get();
+    } catch (com.llmate.exception.LlmException ex) {
+      throw ex;
+    } catch (RuntimeException ex) {
+      throw com.llmate.provider.ProviderErrorClassifier.classify(id, ex);
+    }
+  }
+
+  /** Speech ({@code /audio/speech}) on the deployment's endpoint; a server without it answers 404 (list {@code supported-endpoints} to exclude it). */
+  @Override
+  public com.llmate.model.LlmTtsResponse textToSpeech(com.llmate.model.LlmTtsRequest request) {
+    try {
+      return audio.speech(request, deploymentModel);
     } catch (com.llmate.exception.LlmException ex) {
       throw ex;
     } catch (RuntimeException ex) {

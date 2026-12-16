@@ -22,6 +22,11 @@ public class OpenAiExceptionHandler {
         return json(400, OpenAiErrors.body(ex.getMessage(), "invalid_request_error", ex.param(), ex.code()), null);
     }
 
+    @ExceptionHandler(OpenAiController.OpenAiForbidden.class)
+    public ResponseEntity<Map<String, Object>> forbidden(OpenAiController.OpenAiForbidden ex) {
+        return json(403, OpenAiErrors.body(ex.getMessage(), "invalid_request_error", ex.param(), null), null);
+    }
+
     @ExceptionHandler(OpenAiController.OpenAiNotFound.class)
     public ResponseEntity<Map<String, Object>> notFound(OpenAiController.OpenAiNotFound ex) {
         return json(404, OpenAiErrors.body(ex.getMessage(), "invalid_request_error", ex.param(), "not_found"), null);

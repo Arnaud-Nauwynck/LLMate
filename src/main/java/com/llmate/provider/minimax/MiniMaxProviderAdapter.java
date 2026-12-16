@@ -36,6 +36,6 @@ public class MiniMaxProviderAdapter extends OpenAiCompatibleProviderAdapter {
 
   @Override
   public Set<LlmCapability> capabilities() {
-    return Set.of(LlmCapability.CHAT, LlmCapability.STREAMING);
+    return Set.of(LlmCapability.CHAT, LlmCapability.STREAMING, LlmCapability.TOOL_CALLING);
   }
 }

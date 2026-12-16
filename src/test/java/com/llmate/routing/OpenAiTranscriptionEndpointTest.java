@@ -152,4 +152,18 @@ class OpenAiTranscriptionEndpointTest {
                     .andExpect(jsonPath("$.error.param").value("response_format"));
         }
     }
+
+    @Test
+    void diarizedJsonIsAcceptedAndReturnsTheSegments() throws Exception {
+        Stt a = new Stt();
+        a.segments = List.of(new LlmTranscriptionResponse.Segment(0, 0.0, 1.0, "hello world"));
+        mvc(a).perform(multipart("/v1/audio/transcriptions").file(wav())
+                        .param("model", "a/whisper-1").param("response_format", "diarized_json"))
+                .andExpect(status().isOk())
+                .andExpect(header().string("Content-Type", org.hamcrest.Matchers.startsWith("application/json")))
+                .andExpect(jsonPath("$.text").value("hello world"))
+                .andExpect(jsonPath("$.segments[0].text").value("hello world"));
+        assertThat(a.calls).hasSize(1);
+        assertThat(a.calls.get(0).getResponseFormat()).isEqualTo("diarized_json");
+    }
 }

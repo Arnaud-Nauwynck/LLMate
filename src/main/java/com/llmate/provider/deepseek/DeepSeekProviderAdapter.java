@@ -44,6 +44,6 @@ public class DeepSeekProviderAdapter extends OpenAiCompatibleProviderAdapter {
 
   @Override
   public Set<LlmCapability> capabilities() {
-    return Set.of(LlmCapability.CHAT, LlmCapability.STREAMING, LlmCapability.JSON_MODE);
+    return Set.of(LlmCapability.CHAT, LlmCapability.STREAMING, LlmCapability.TOOL_CALLING, LlmCapability.JSON_MODE);
   }
 }

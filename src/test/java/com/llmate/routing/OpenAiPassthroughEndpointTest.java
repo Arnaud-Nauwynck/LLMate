@@ -1,6 +1,7 @@
 package com.llmate.routing;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.delete;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.multipart;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
@@ -119,6 +120,16 @@ class OpenAiPassthroughEndpointTest {
                 .andExpect(content().string("{\"id\":\"file-1\",\"object\":\"file\"}"));
         assertThat(a.calls.get(0).method()).isEqualTo("GET");
         assertThat(a.calls.get(0).body()).isEmpty();
+    }
+
+    @Test
+    void deleteModelIsRefusedInOpenAiShapeWithoutCallingTheProvider() throws Exception {
+        Wire a = new Wire(Set.of(LlmCapability.PASSTHROUGH));
+        mvc(a, null).perform(delete("/v1/models/a/gpt-4o"))
+                .andExpect(status().isForbidden())
+                .andExpect(jsonPath("$.error.type").value("invalid_request_error"))
+                .andExpect(jsonPath("$.error.param").value("model"));
+        assertThat(a.calls).isEmpty();
     }
 
     @Test

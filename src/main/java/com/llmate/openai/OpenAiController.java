@@ -51,6 +51,20 @@ public class OpenAiController {
         }
     }
 
+    /** A 403 in OpenAI shape for an operation LLMate does not perform (DELETE /v1/models/{model}). */
+    public static final class OpenAiForbidden extends RuntimeException {
+        private final String param;
+
+        public OpenAiForbidden(String message, String param) {
+            super(message);
+            this.param = param;
+        }
+
+        public String param() {
+            return param;
+        }
+    }
+
     /** A 404 in OpenAI shape for a missing stored resource. */
     public static final class OpenAiNotFound extends RuntimeException {
         private final String param;
@@ -974,7 +988,7 @@ public class OpenAiController {
 
     // ── audio transcriptions ─────────────────────────────────────────
 
-    private static final Set<String> TRANSCRIPTION_FORMATS = Set.of("json", "text", "srt", "vtt", "verbose_json");
+    private static final Set<String> TRANSCRIPTION_FORMATS = Set.of("json", "text", "srt", "vtt", "verbose_json", "diarized_json");
 
     /** OpenAI multipart body: {@code file} (required), {@code model} (required), {@code language}, {@code prompt}, ... */
     @PostMapping(value = "/audio/transcriptions", consumes = MediaType.MULTIPART_FORM_DATA_VALUE)
@@ -1171,6 +1185,9 @@ public class OpenAiController {
             if (r.getWords() != null) {
                 out.put("words", r.getWords());
             }
+        } else if (fmt.equals("diarized_json") && r.getSegments() != null) {
+            // diarized_json: the segments the upstream returned (speaker labels are not carried by the model yet)
+            out.put("segments", r.getSegments());
         }
         return ok.contentType(MediaType.APPLICATION_JSON).body(out);
     }

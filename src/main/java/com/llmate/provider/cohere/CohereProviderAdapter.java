@@ -36,6 +36,6 @@ public class CohereProviderAdapter extends OpenAiCompatibleProviderAdapter {
 
   @Override
   public Set<LlmCapability> capabilities() {
-    return Set.of(LlmCapability.CHAT, LlmCapability.STREAMING, LlmCapability.TOOL_CALLING);
+    return Set.of(LlmCapability.CHAT, LlmCapability.STREAMING, LlmCapability.TOOL_CALLING, LlmCapability.EMBEDDINGS);
   }
 }

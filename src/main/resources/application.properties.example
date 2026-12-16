@@ -129,6 +129,8 @@ llmate.providers.googlegenai.base-url=https://generativelanguage.googleapis.com/
 llmate.providers.huggingface.enabled=false
 llmate.providers.huggingface.api-key=${HUGGINGFACE_API_KEY:your-huggingface-key-here}
 llmate.providers.huggingface.base-url=https://api-inference.huggingface.co/v1
+# Embeddings need an endpoint that serves {base-url}/embeddings (a TEI or other OpenAI-compatible Inference Endpoint):
+# the serverless api-inference URL above does not. Point base-url at your endpoint's /v1 root for embedding models.
 
 # ---------------------------------------------------------
 # MiniMax  (OpenAI-compatible)

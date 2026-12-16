@@ -160,7 +160,8 @@ public class MistralProviderAdapter implements LlmProviderAdapter {
         LlmCapability.STREAMING,
         LlmCapability.TOOL_CALLING,
         LlmCapability.JSON_MODE,
-        LlmCapability.MODERATION);
+        LlmCapability.MODERATION,
+        LlmCapability.EMBEDDINGS);
   }
 
   @Override
@@ -300,6 +301,48 @@ public class MistralProviderAdapter implements LlmProviderAdapter {
         scores.put(e.getKey(), e.getValue().asDouble());
       }
       return new LlmModerationResponse(providerId(), model, flagged, categories, scores);
+    } catch (Exception ex) {
+      throw mapException(ex);
+    }
+  }
+
+  /**
+   * {@code POST {base}/v1/embeddings} ({@code mistral-embed}, {@code codestral-embed}). {@code dimensions} goes as
+   * Mistral's {@code output_dimension}. Same base URL and key as moderation.
+   */
+  @Override
+  public LlmEmbeddingResponse embed(LlmEmbeddingRequest request) {
+    if (moderationBaseUrl == null) {
+      throw new UnsupportedOperationException("Mistral embeddings need a base URL (spring.ai.mistralai.base-url or a model-list deployment)");
+    }
+    try {
+      var json = new com.fasterxml.jackson.databind.ObjectMapper();
+      String model = request.getModel() != null ? request.getModel() : deploymentModel != null ? deploymentModel : "mistral-embed";
+      java.util.Map<String, Object> body = new java.util.LinkedHashMap<>();
+      body.put("model", model);
+      body.put("input", request.getInputs());
+      if (request.getDimensions() != null) {
+        body.put("output_dimension", request.getDimensions());
+      }
+      String base = moderationBaseUrl.endsWith("/") ? moderationBaseUrl.substring(0, moderationBaseUrl.length() - 1) : moderationBaseUrl;
+      var http = java.net.http.HttpRequest.newBuilder(java.net.URI.create(base + "/v1/embeddings"))
+          .header("Content-Type", "application/json").header("Authorization", "Bearer " + moderationKey)
+          .POST(java.net.http.HttpRequest.BodyPublishers.ofString(json.writeValueAsString(body))).build();
+      var resp = java.net.http.HttpClient.newHttpClient().send(http, java.net.http.HttpResponse.BodyHandlers.ofString());
+      if (resp.statusCode() >= 400) {
+        throw new org.springframework.web.client.HttpClientErrorException(
+            org.springframework.http.HttpStatusCode.valueOf(resp.statusCode()), resp.body());
+      }
+      var root = json.readTree(resp.body());
+      List<float[]> vectors = new ArrayList<>();
+      for (var d : root.path("data")) {
+        float[] v = new float[d.path("embedding").size()];
+        for (int i = 0; i < v.length; i++) {
+          v[i] = (float) d.path("embedding").get(i).asDouble();
+        }
+        vectors.add(v);
+      }
+      return new LlmEmbeddingResponse(providerId(), model, vectors, LlmUsage.of(root.path("usage").path("prompt_tokens").asInt(0), 0));
     } catch (Exception ex) {
       throw mapException(ex);
     }

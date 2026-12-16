@@ -11,7 +11,9 @@ import org.springframework.web.bind.annotation.RestControllerAdvice;
 
 import java.util.Map;
 
-/** OpenAI-shaped errors, scoped to {@link OpenAiController} (the native API keeps {@code ErrorDto}). */
+/** OpenAI-shaped errors, scoped to the /v1 controllers (the native API keeps {@code ErrorDto}). Highest precedence: without it the unscoped
+ * GlobalExceptionHandler can win the tie (LLMate_work-o8q). */
+@org.springframework.core.annotation.Order(org.springframework.core.Ordered.HIGHEST_PRECEDENCE)
 @RestControllerAdvice(assignableTypes = {OpenAiController.class, OpenAiModelInfoController.class, OpenAiPassthroughController.class, OpenAiResponsesController.class, OpenAiConversationsController.class, OpenAiCompletionsController.class, OpenAiImageEditsController.class, OpenAiStoredCompletionsController.class})
 public class OpenAiExceptionHandler {
 

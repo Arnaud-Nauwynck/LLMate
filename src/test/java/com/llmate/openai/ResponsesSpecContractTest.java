@@ -58,42 +58,23 @@ class ResponsesSpecContractTest {
     }
 
     private static void patch(JsonNode n) {
-        if (n instanceof com.fasterxml.jackson.databind.node.ObjectNode o) {
-            // LLMate_work-s0h
-            if ("response".equals(o.path("object").asText()) && !o.has("access_programs")) {
-                o.putNull("access_programs");
-            }
-            // LLMate_work-nw4
-            String type = o.path("type").asText();
-            if (!o.has("logprobs") && (("output_text".equals(type) && o.has("annotations"))
-                    || "response.output_text.delta".equals(type) || "response.output_text.done".equals(type))) {
-                o.putArray("logprobs");
-            }
-            // LLMate_work-dhv
-            if (o.path("input_tokens_details") instanceof com.fasterxml.jackson.databind.node.ObjectNode d
-                    && !d.has("cache_write_tokens")) {
-                d.put("cache_write_tokens", 0);
-            }
-        }
+        // no known gaps left to fill
         n.forEach(ResponsesSpecContractTest::patch);
     }
 
-    @org.junit.jupiter.api.Disabled("LLMate_work-s0h: Response.access_programs is required by the spec")
     @Test
     void responseCarriesAccessPrograms() {
         var events = stream(Flux.just(LlmStreamChunk.builder().id("x").model("m").finished(true).build()));
         assertThat(events.get(0).path("response").has("access_programs")).isTrue();
     }
 
-    @org.junit.jupiter.api.Disabled("LLMate_work-dhv: usage.input_tokens_details requires cache_write_tokens")
     @Test
     void usageCarriesCacheWriteTokens() {
-        var events = stream(Flux.just(LlmStreamChunk.builder().id("x").model("m").finished(true).build()));
+        var events = stream(Flux.just(LlmStreamChunk.done("x", "p", "m", new com.llmate.model.LlmUsage(10, 2, 12, 3, 4, 0))));
         JsonNode done = events.get(events.size() - 1);
-        assertThat(done.path("response").path("usage").path("input_tokens_details").has("cache_write_tokens")).isTrue();
+        assertThat(done.path("response").path("usage").path("input_tokens_details").path("cache_write_tokens").asInt()).isEqualTo(4);
     }
 
-    @org.junit.jupiter.api.Disabled("LLMate_work-nw4: output_text content parts require logprobs")
     @Test
     void outputTextPartCarriesLogprobs() {
         var events = stream(Flux.just(LlmStreamChunk.builder().id("x").model("m").deltaContent("a").build(),
@@ -165,6 +146,7 @@ class ResponsesSpecContractTest {
         Map<String, Object> resp = new HashMap<>();
         resp.put("id", "resp_1");
         resp.put("object", "response");
+        resp.put("access_programs", null);
         resp.put("model", "m");
         resp.put("status", "completed");
         resp.put("created_at", 1);

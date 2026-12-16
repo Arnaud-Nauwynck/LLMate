@@ -78,4 +78,28 @@ class ResponsesRefusalStreamTest {
         assertThat(((Map<?, ?>) parts.get(1)).get("type")).isEqualTo("refusal");
         assertThat(((Map<?, ?>) parts.get(1)).get("refusal")).isEqualTo("no.");
     }
+
+    @Test
+    void textAfterRefusalGetsItsOwnContentIndex() {
+        Flux<LlmStreamChunk> chunks = Flux.just(
+                LlmStreamChunk.builder().id("x").model("m").refusalDelta("no.").build(),
+                LlmStreamChunk.builder().id("x").model("m").deltaContent("But ").build(),
+                LlmStreamChunk.builder().id("x").model("m").finished(true).finishReason("stop").build());
+        List<Map<String, Object>> events = stream(chunks);
+
+        Map<String, Object> refusalDelta = events.stream()
+                .filter(e -> "response.refusal.delta".equals(e.get("type"))).findFirst().orElseThrow();
+        Map<String, Object> textDelta = events.stream()
+                .filter(e -> "response.output_text.delta".equals(e.get("type"))).findFirst().orElseThrow();
+        assertThat(refusalDelta.get("content_index")).isEqualTo(0);
+        assertThat(textDelta.get("content_index")).isEqualTo(1);
+
+        @SuppressWarnings("unchecked")
+        Map<String, Object> completed = (Map<String, Object>) events.get(events.size() - 1).get("response");
+        @SuppressWarnings("unchecked")
+        Map<String, Object> message = (Map<String, Object>) ((List<?>) completed.get("output")).get(0);
+        List<?> parts = (List<?>) message.get("content");
+        assertThat(((Map<?, ?>) parts.get(0)).get("type")).isEqualTo("refusal");
+        assertThat(((Map<?, ?>) parts.get(1)).get("type")).isEqualTo("output_text");
+    }
 }

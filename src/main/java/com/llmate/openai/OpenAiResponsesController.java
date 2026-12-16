@@ -2836,6 +2836,7 @@ public class OpenAiResponsesController {
         p.put("type", "output_text");
         p.put("text", text);
         p.put("annotations", List.of());
+        p.put("logprobs", List.of()); // required by the spec; no adapter returns logprobs yet
         return p;
     }
 
@@ -2853,7 +2854,7 @@ public class OpenAiResponsesController {
     static Map<String, Object> usage(LlmUsage u) {
         Map<String, Object> m = new LinkedHashMap<>();
         m.put("input_tokens", u.getPromptTokens());
-        m.put("input_tokens_details", Map.of("cached_tokens", u.getCachedTokens()));
+        m.put("input_tokens_details", Map.of("cached_tokens", u.getCachedTokens(), "cache_write_tokens", u.getCacheCreationTokens()));
         m.put("output_tokens", u.getCompletionTokens());
         m.put("output_tokens_details", Map.of("reasoning_tokens", u.getReasoningTokens()));
         m.put("total_tokens", u.getTotalTokens());
@@ -2866,6 +2867,7 @@ public class OpenAiResponsesController {
         Map<String, Object> m = new LinkedHashMap<>();
         m.put("id", id);
         m.put("object", "response");
+        m.put("access_programs", null);
         m.put("created_at", created);
         m.put("status", status);
         m.put("error", null);
@@ -2922,8 +2924,8 @@ public class OpenAiResponsesController {
                     String text = String.valueOf(part.get("text"));
                     out.add(ev(seq, "response.content_part.added", fields("item_id", id, "output_index", idx, "content_index", ci,
                             "part", textPart(""))));
-                    out.add(ev(seq, "response.output_text.delta", fields("item_id", id, "output_index", idx, "content_index", ci, "delta", text)));
-                    out.add(ev(seq, "response.output_text.done", fields("item_id", id, "output_index", idx, "content_index", ci, "text", text)));
+                    out.add(ev(seq, "response.output_text.delta", fields("item_id", id, "output_index", idx, "content_index", ci, "delta", text, "logprobs", List.of())));
+                    out.add(ev(seq, "response.output_text.done", fields("item_id", id, "output_index", idx, "content_index", ci, "text", text, "logprobs", List.of())));
                     out.add(ev(seq, "response.content_part.done", fields("item_id", id, "output_index", idx, "content_index", ci, "part", part)));
                     ci++;
                 }
@@ -3076,6 +3078,8 @@ public class OpenAiResponsesController {
         boolean[] itemOpen = {false};
         boolean[] refusalOpen = {false};
         int[] refusalCi = {0};
+        int[] textCi = {0};
+        int[] partCount = {0}; // each content part of the message gets the next content_index, in the order it opens
         StringBuilder refusal = new StringBuilder();
         java.util.function.Consumer<List<ServerSentEvent<String>>> openItem = o -> {
             if (!itemOpen[0]) {
@@ -3088,7 +3092,8 @@ public class OpenAiResponsesController {
             openItem.accept(o);
             if (!started[0]) {
                 started[0] = true;
-                o.add(ev(seq, "response.content_part.added", fields("item_id", msgId, "output_index", msgIdx[0], "content_index", 0,
+                textCi[0] = partCount[0]++;
+                o.add(ev(seq, "response.content_part.added", fields("item_id", msgId, "output_index", msgIdx[0], "content_index", textCi[0],
                         "part", textPart(""))));
             }
         };
@@ -3128,7 +3133,7 @@ public class OpenAiResponsesController {
                 openItem.accept(out);
                 if (!refusalOpen[0]) {
                     refusalOpen[0] = true;
-                    refusalCi[0] = started[0] ? 1 : 0;
+                    refusalCi[0] = partCount[0]++;
                     out.add(ev(seq, "response.content_part.added", fields("item_id", msgId, "output_index", msgIdx[0],
                             "content_index", refusalCi[0], "part", refusalPart(""))));
                 }
@@ -3144,7 +3149,7 @@ public class OpenAiResponsesController {
                 }
                 openText.accept(out);
                 text.append(d);
-                out.add(ev(seq, "response.output_text.delta", fields("item_id", msgId, "output_index", msgIdx[0], "content_index", 0, "delta", d)));
+                out.add(ev(seq, "response.output_text.delta", fields("item_id", msgId, "output_index", msgIdx[0], "content_index", textCi[0], "delta", d, "logprobs", List.of())));
             }
             if (c.getAnnotations() != null && !c.getAnnotations().isEmpty()) {
                 List<Map<String, Object>> converted = outputAnnotations(c.getAnnotations());
@@ -3156,7 +3161,7 @@ public class OpenAiResponsesController {
                     openText.accept(out);
                     annots.add(a);
                     out.add(ev(seq, "response.output_text.annotation.added", fields("item_id", msgId, "output_index", msgIdx[0],
-                            "content_index", 0, "annotation_index", annots.size() - 1, "annotation", a)));
+                            "content_index", textCi[0], "annotation_index", annots.size() - 1, "annotation", a)));
                 }
             }
             if (c.getToolCalls() != null) {
@@ -3178,7 +3183,7 @@ public class OpenAiResponsesController {
                     }
                     annots.add(a);
                     out.add(ev(seq, "response.output_text.annotation.added", fields("item_id", msgId, "output_index", msgIdx[0],
-                            "content_index", 0, "annotation_index", annots.size() - 1, "annotation", a)));
+                            "content_index", textCi[0], "annotation_index", annots.size() - 1, "annotation", a)));
                 }
                 if (itemOpen[0]) {
                     List<Object> parts = new ArrayList<>();
@@ -3188,17 +3193,18 @@ public class OpenAiResponsesController {
                         if (!annots.isEmpty()) {
                             part.put("annotations", annots);
                         }
-                        out.add(ev(seq, "response.output_text.done", fields("item_id", msgId, "output_index", msgIdx[0], "content_index", 0, "text", full)));
-                        out.add(ev(seq, "response.content_part.done", fields("item_id", msgId, "output_index", msgIdx[0], "content_index", 0, "part", part)));
+                        out.add(ev(seq, "response.output_text.done", fields("item_id", msgId, "output_index", msgIdx[0], "content_index", textCi[0], "text", full, "logprobs", List.of())));
+                        out.add(ev(seq, "response.content_part.done", fields("item_id", msgId, "output_index", msgIdx[0], "content_index", textCi[0], "part", part)));
                         parts.add(part);
                     }
+                    int textPos = parts.size() - 1;
                     if (refusalOpen[0]) {
                         Map<String, Object> rp = refusalPart(refusal.toString());
                         out.add(ev(seq, "response.refusal.done", fields("item_id", msgId, "output_index", msgIdx[0],
                                 "content_index", refusalCi[0], "refusal", refusal.toString())));
                         out.add(ev(seq, "response.content_part.done", fields("item_id", msgId, "output_index", msgIdx[0],
                                 "content_index", refusalCi[0], "part", rp)));
-                        parts.add(rp);
+                        parts.add(started[0] && refusalCi[0] < textCi[0] ? textPos : parts.size(), rp); // content order = content_index order
                     }
                     Map<String, Object> item = messageItem(msgId, "", "completed");
                     item.put("content", parts);

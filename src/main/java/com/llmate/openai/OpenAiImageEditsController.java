@@ -28,8 +28,10 @@ import java.util.Set;
 /**
  * OpenAI {@code /v1/images/edits} (multipart: {@code image} / {@code image[]}, {@code mask}, {@code prompt}, ...), routed
  * through {@link LlmGateway#editImageWithMeta} to the adapter's {@code editImage}. An {@code openai-passthrough} deployment
- * gets the caller's multipart as is (model part replaced). A streamed edit, or a body that is not multipart, is left to the
- * passthrough catch-all, which relays it and prices it.
+ * gets the caller's multipart as is (model part replaced). A body that is not multipart is left to the passthrough
+ * catch-all. A streamed edit ({@code stream=true}) is relayed by the catch-all when an openai-passthrough deployment
+ * serves the model; otherwise the adapter edits as usual and the images are sent as {@code image_edit.completed} SSE
+ * events (no {@code image_edit.partial_image}: the providers give no partial frames, {@code partial_images} is a maximum).
  */
 @RestController
 @RequestMapping("/v1")
@@ -85,8 +87,17 @@ public class OpenAiImageEditsController {
         } catch (jakarta.servlet.ServletException e) {
             throw new OpenAiController.OpenAiBadRequest("invalid multipart body: " + e.getMessage(), null, "invalid_request");
         }
-        if ("true".equalsIgnoreCase(fields.get("stream"))) {
-            return passthrough.forward(http, httpResponse);
+        boolean stream = "true".equalsIgnoreCase(fields.get("stream"));
+        if (stream) {
+            try {
+                return passthrough.forward(http, httpResponse);
+            } catch (LlmNoProviderFoundException | LlmNoDeploymentException | UnsupportedOperationException e) {
+                if (variation) {
+                    throw new OpenAiController.OpenAiBadRequest("'stream' on image variations needs an openai-passthrough deployment",
+                            "stream", "unsupported_parameter");
+                }
+                // no openai-passthrough deployment: edited below, the answer sent as SSE events
+            }
         }
         String model = firstNonBlank(http.getHeader("x-llmate-model"), fields.get("model"),
                 props.getOpenaiPassthrough().getDefaultModel());
@@ -140,6 +151,9 @@ public class OpenAiImageEditsController {
                 gateway.imageCostOfServed(meta.servedBy(), r.getImages().size(), req.getSize(), req.getQuality()));
         var ok = OpenAiController.withRateLimit(ResponseEntity.ok(), gateway, meta.servedBy())
                 .contentType(MediaType.APPLICATION_JSON);
+        if (stream) {
+            return streamCompleted(r, req, fields, ok, httpResponse);
+        }
         if (r.getWireBody() != null) {
             return ok.body(r.getWireBody());
         }
@@ -161,6 +175,40 @@ public class OpenAiImageEditsController {
         out.put("created", r.getCreatedAt() != null ? r.getCreatedAt().getEpochSecond() : System.currentTimeMillis() / 1000);
         out.put("data", data);
         return ok.body(out);
+    }
+
+    /** The edited images as {@code image_edit.completed} events, written straight to the servlet response. */
+    private ResponseEntity<?> streamCompleted(LlmImageResponse r, LlmImageEditRequest req, Map<String, String> fields,
+            ResponseEntity.BodyBuilder ok, HttpServletResponse http) throws IOException {
+        ok.build().getHeaders().forEach((k, v) -> v.forEach(x -> http.addHeader(k, x)));
+        http.setStatus(200);
+        http.setContentType("text/event-stream");
+        http.setCharacterEncoding("UTF-8");
+        long created = r.getCreatedAt() != null ? r.getCreatedAt().getEpochSecond() : System.currentTimeMillis() / 1000;
+        var mapper = new com.fasterxml.jackson.databind.ObjectMapper();
+        try (var os = http.getOutputStream()) {
+            for (var img : r.getImages()) {
+                Map<String, Object> ev = new LinkedHashMap<>();
+                ev.put("type", "image_edit.completed");
+                ev.put("b64_json", img.getB64Json());
+                ev.put("created_at", created);
+                ev.put("size", req.getSize() != null ? req.getSize() : "auto");
+                ev.put("quality", req.getQuality() != null ? req.getQuality() : "auto");
+                ev.put("background", req.getBackground() != null ? req.getBackground() : "auto");
+                ev.put("output_format", req.getOutputFormat() != null ? req.getOutputFormat() : "png");
+                ev.put("model", r.getModel() != null ? r.getModel() : req.getModel());
+                if (fields.get("user") != null) {
+                    ev.put("safety_identifier", fields.get("user"));
+                }
+                // the providers bill per image, not by token
+                ev.put("usage", Map.of("total_tokens", 0, "input_tokens", 0, "output_tokens", 0,
+                        "input_tokens_details", Map.of("text_tokens", 0, "image_tokens", 0)));
+                os.write(("event: image_edit.completed\ndata: " + mapper.writeValueAsString(ev) + "\n\n")
+                        .getBytes(StandardCharsets.UTF_8));
+                os.flush();
+            }
+        }
+        return null;
     }
 
     private static String firstNonBlank(String... vs) {

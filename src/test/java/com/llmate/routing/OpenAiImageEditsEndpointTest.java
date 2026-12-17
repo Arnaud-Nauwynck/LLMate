@@ -158,6 +158,66 @@ class OpenAiImageEditsEndpointTest {
                 .andExpect(jsonPath("$.error.param").value("model"));
     }
 
+    /** stream=true without an openai-passthrough deployment: edited by the adapter, sent as image_edit.completed (LLMate_work-56m). */
+    @Test
+    void aStreamedEditOnANonPassthroughAdapterIsSentAsCompletedEvents() throws Exception {
+        Editor a = new Editor();
+        var res = mvc(a).perform(multipart("/v1/images/edits")
+                        .part(field("model", "a/gpt-image-1"))
+                        .part(field("prompt", "add a hat"))
+                        .part(field("stream", "true"))
+                        .part(field("partial_images", "2"))
+                        .part(field("size", "1024x1024"))
+                        .part(file("image", "one.png", "image/png", new byte[] {1})))
+                .andExpect(status().isOk())
+                .andReturn().getResponse();
+        assertThat(res.getContentType()).startsWith("text/event-stream");
+        String body = res.getContentAsString();
+        assertThat(body).startsWith("event: image_edit.completed\ndata: {\"type\":\"image_edit.completed\",\"b64_json\":\"QUJD\"")
+                .contains("\"size\":\"1024x1024\"", "\"quality\":\"auto\"", "\"output_format\":\"png\"", "\"usage\":")
+                .endsWith("\n\n").doesNotContain("partial_image");
+        assertThat(a.calls).hasSize(1);
+    }
+
+    /** An adapter that serves the passthrough: a streamed edit is relayed as the upstream sends it. */
+    static final class WireEditor implements LlmProviderAdapter {
+        final List<LlmPassthroughRequest> calls = new ArrayList<>();
+
+        @Override public String providerId() { return "a"; }
+        @Override public Set<LlmCapability> capabilities() { return Set.of(LlmCapability.IMAGE_GENERATION, LlmCapability.PASSTHROUGH); }
+        @Override public LlmChatResponse chat(LlmChatRequest r) { throw new UnsupportedOperationException(); }
+        @Override public LlmPassthroughResponse passthrough(LlmPassthroughRequest r) {
+            calls.add(r);
+            byte[] sse = "event: image_edit.partial_image\ndata: {\"type\":\"image_edit.partial_image\"}\n\n".getBytes(StandardCharsets.UTF_8);
+            return new LlmPassthroughResponse(200, "text/event-stream", null, new java.io.ByteArrayInputStream(sse));
+        }
+    }
+
+    @Test
+    void aStreamedEditOnAPassthroughDeploymentIsRelayed() throws Exception {
+        WireEditor a = new WireEditor();
+        var res = mvc(a).perform(multipart("/v1/images/edits")
+                        .part(field("model", "a/gpt-image-1"))
+                        .part(field("prompt", "add a hat"))
+                        .part(field("stream", "true"))
+                        .part(file("image", "one.png", "image/png", new byte[] {1})))
+                .andExpect(status().isOk())
+                .andReturn().getResponse();
+        assertThat(res.getContentAsString()).contains("image_edit.partial_image");
+        assertThat(a.calls).hasSize(1);
+        assertThat(a.calls.get(0).stream()).isTrue();
+    }
+
+    @Test
+    void aStreamedVariationWithoutPassthroughIsRefused() throws Exception {
+        mvc(new Varier()).perform(multipart("/v1/images/variations")
+                        .part(field("model", "a/dall-e-2"))
+                        .part(field("stream", "true"))
+                        .part(file("image", "one.png", "image/png", new byte[] {1})))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.error.param").value("stream"));
+    }
+
     @Test
     void anEditWithoutImageOrPromptIsA400() throws Exception {
         mvc(new Editor()).perform(multipart("/v1/images/edits")

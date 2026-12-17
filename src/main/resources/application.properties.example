@@ -382,3 +382,6 @@ management.tracing.sampling.probability=1.0
 # Moderation fallback: a chat model (LLM-as-judge or a Llama Guard deployment) that judges the text when the requested
 # model has no native moderation endpoint; its verdict is mapped onto the OpenAI categories (scores are 0.0 / 1.0).
 # llmate.moderation.fallback-model=my-guard-group
+
+# Longest a /v1 or /api/v1 request may take, streams included (default 10m); past it: 504 "timeout".
+# spring.mvc.async.request-timeout=10m

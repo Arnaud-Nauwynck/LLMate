@@ -38,6 +38,17 @@ public class GlobalExceptionHandler {
     return ResponseEntity.badRequest().body(ErrorDto.of("UnsupportedCapability", ex.getMessage()));
   }
 
+  /** The async request ran past {@code spring.mvc.async.request-timeout}: a 504, unless a stream already began. */
+  @ExceptionHandler(org.springframework.web.context.request.async.AsyncRequestTimeoutException.class)
+  public ResponseEntity<ErrorDto> handleAsyncTimeout(org.springframework.web.context.request.async.AsyncRequestTimeoutException ex,
+      jakarta.servlet.http.HttpServletResponse response) {
+    log.warn("Request timed out (spring.mvc.async.request-timeout)");
+    if (response.isCommitted()) {
+      return null;
+    }
+    return buildResponse(LlmErrorCode.LLM_TIMEOUT, "The request timed out (spring.mvc.async.request-timeout).", null);
+  }
+
   @ExceptionHandler(LlmException.class)
   public ResponseEntity<ErrorDto> handleLlmException(LlmException ex) {
     LlmErrorCode code = ex.getErrorCode();

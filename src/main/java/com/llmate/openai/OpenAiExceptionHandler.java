@@ -40,6 +40,18 @@ public class OpenAiExceptionHandler {
         return json(400, OpenAiErrors.body(ex.getMessage(), "invalid_request_error", null, null), null);
     }
 
+    /** The async request ran past {@code spring.mvc.async.request-timeout}: a 504, unless a stream already began. */
+    @ExceptionHandler(org.springframework.web.context.request.async.AsyncRequestTimeoutException.class)
+    public ResponseEntity<Map<String, Object>> asyncTimeout(org.springframework.web.context.request.async.AsyncRequestTimeoutException ex,
+            jakarta.servlet.http.HttpServletResponse response) {
+        log.warn("Request timed out (spring.mvc.async.request-timeout)");
+        if (response.isCommitted()) {
+            return null;
+        }
+        return json(504, OpenAiErrors.body("The request timed out (spring.mvc.async.request-timeout).", "timeout", null,
+                "timeout"), null);
+    }
+
     @ExceptionHandler(LlmException.class)
     public ResponseEntity<?> llm(LlmException ex) {
         LlmErrorCode c = ex.getErrorCode();

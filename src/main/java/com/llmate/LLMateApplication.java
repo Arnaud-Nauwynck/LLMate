@@ -49,10 +49,41 @@ import org.springframework.boot.context.properties.EnableConfigurationProperties
  * ─────────────────────────────────────────────────────
  */
 @SpringBootApplication(exclude = {
-        // org.springframework.boot.jdbc.autoconfigure.DataSourceAutoConfiguration.class,
+        // JDBC is on the classpath (postgresql driver): without spring.datasource.url Boot would fail to start;
+        // DataSourceWhenConfigured brings it back when a URL is set (llmate.store.type=jdbc may use that DataSource)
+        org.springframework.boot.jdbc.autoconfigure.DataSourceAutoConfiguration.class,
         org.springframework.ai.vectorstore.pgvector.autoconfigure.PgVectorStoreAutoConfiguration.class
 })
 public class LLMateApplication {
+
+    /**
+     * Defaults, at the lowest precedence so users can still override them.
+     * <ul>
+     * <li>The router owns retries: Spring AI's own RetryTemplate (10 attempts, up to 3 min of backoff) must not run
+     * underneath it.</li>
+     * <li>Audio uploads (/audio/transcriptions): OpenAI's 25 MB limit instead of Spring's 1 MB default.</li>
+     * <li>Async requests (the Mono/Flux handlers: chat, streams, the Responses tool loops): 10 minutes, like LiteLLM's
+     * request timeout, instead of the servlet container's 30 s, which cut slow models and long tool runs with a 500.</li>
+     * </ul>
+     */
+    public static final java.util.Map<String, Object> DEFAULT_PROPERTIES = java.util.Map.of(
+            "spring.ai.retry.max-attempts", "1",
+            "spring.servlet.multipart.max-file-size", "25MB",
+            "spring.servlet.multipart.max-request-size", "26MB",
+            "spring.mvc.async.request-timeout", "10m",
+            // Spring AI builds these chat models at startup and refuses an empty key; LLMate only uses them when
+            // llmate.providers.<name>.enabled=true. The usual environment variables, else a placeholder.
+            "spring.ai.openai.api-key", "${OPENAI_API_KEY:unset}",
+            "spring.ai.anthropic.api-key", "${ANTHROPIC_API_KEY:unset}",
+            "spring.ai.mistralai.api-key", "${MISTRAL_API_KEY:unset}");
+
+    /** Spring Boot's DataSource, only when {@code spring.datasource.url} is set (excluded above otherwise). */
+    @org.springframework.context.annotation.Configuration(proxyBeanMethods = false)
+    @org.springframework.boot.autoconfigure.condition.ConditionalOnProperty("spring.datasource.url")
+    @org.springframework.context.annotation.Import(
+            org.springframework.boot.jdbc.autoconfigure.DataSourceAutoConfiguration.class)
+    static class DataSourceWhenConfigured {
+    }
 
     public static void main(String[] args) {
         System.out.println("""
@@ -62,13 +93,13 @@ public class LLMateApplication {
                 |         Starting on http://localhost:8080             |
                 +======================================================+
                 """);
+        application().run(args);
+    }
+
+    /** The application as {@code main} runs it, with {@link #DEFAULT_PROPERTIES}. */
+    public static SpringApplication application() {
         SpringApplication app = new SpringApplication(LLMateApplication.class);
-        // The router owns retries: Spring AI's own RetryTemplate (10 attempts, up to 3 min of
-        // backoff) must not run underneath it. Lowest precedence, so users can still override.
-        // Audio uploads (/audio/transcriptions): OpenAI's 25 MB limit instead of Spring's 1 MB default.
-        app.setDefaultProperties(java.util.Map.of("spring.ai.retry.max-attempts", "1",
-                "spring.servlet.multipart.max-file-size", "25MB",
-                "spring.servlet.multipart.max-request-size", "26MB"));
-        app.run(args);
+        app.setDefaultProperties(DEFAULT_PROPERTIES);
+        return app;
     }
 }

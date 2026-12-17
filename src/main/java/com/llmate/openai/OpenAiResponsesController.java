@@ -120,6 +120,10 @@ public class OpenAiResponsesController {
                                     ? responses(body, headers, true) : Mono.error(e))
                     : forwarded;
         }
+        Integer compactAt = compactThreshold(body);
+        if (compactAt != null) {
+            return withCompaction(body, headers, compactAt);
+        }
         if (Boolean.TRUE.equals(body.get("background")) && Boolean.TRUE.equals(body.get("stream"))) {
             // background + stream: the run is queued as a plain background call, then its events are streamed (response.queued
             // first); the events are stored when the run ends, and GET /responses/{id}?stream=true&starting_after=N resumes them
@@ -163,7 +167,10 @@ public class OpenAiResponsesController {
                 var c = conversations.load(convId);
                 if (c.isPresent()) {
                     c.get().items().addAll(inputs);
-                    c.get().items().addAll(out);
+                    // an item the conversation already holds (the compaction item) is not appended twice
+                    Set<Object> held = new java.util.HashSet<>();
+                    c.get().items().forEach(i -> held.add(i.get("id")));
+                    out.stream().filter(i -> i.get("id") == null || !held.contains(i.get("id"))).forEach(c.get().items()::add);
                     conversations.save(c.get());
                 }
             }
@@ -1886,6 +1893,180 @@ public class OpenAiResponsesController {
         return Map.of("object", "response.input_tokens", "input_tokens", n);
     }
 
+    /** Instruction of the summariser call behind {@code POST /responses/compact}. */
+    static final String COMPACT_PROMPT = "Summarize the conversation so far so that it can replace it as context for the next"
+            + " turn. Keep the user's goals, decisions, facts, names, identifiers and open tasks. Reply with the summary only.";
+
+    /**
+     * Compacts a conversation: the model summarises the input (and the history of {@code previous_response_id}); the answer is
+     * the user messages kept as they were plus one {@code compaction} item whose {@code encrypted_content} is the summary
+     * (the chat side reads it back as a summary message, see {@code toChatBody}).
+     */
+    @PostMapping("/responses/compact")
+    public Map<String, Object> compact(@RequestBody Map<String, Object> body, @RequestHeader Map<String, String> headers) {
+        if (!(body.get("model") instanceof String model) || model.isBlank()) {
+            throw new OpenAiController.OpenAiBadRequest("'model' is required", "model", "missing_required_parameter");
+        }
+        Map<String, Object> source = new LinkedHashMap<>();
+        source.put("model", model);
+        if (body.get("input") != null) {
+            source.put("input", body.get("input"));
+        }
+        if (body.get("previous_response_id") != null) {
+            source.put("previous_response_id", body.get("previous_response_id"));
+        }
+        LlmUsage[] used = new LlmUsage[1];
+        List<Map<String, Object>> output = compactItems(source, body.get("instructions") instanceof String i ? i : null, headers, used);
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("id", newId("resp_"));
+        out.put("object", "response.compaction");
+        out.put("created_at", java.time.Instant.now().getEpochSecond());
+        out.put("output", output);
+        out.put("usage", usage(used[0] != null ? used[0] : new LlmUsage()));
+        return out;
+    }
+
+    /** The user messages of {@code source} (model, input, previous_response_id) plus a summary {@code compaction} item. */
+    private List<Map<String, Object>> compactItems(Map<String, Object> source, String instructions, Map<String, String> headers,
+            LlmUsage[] usageOut) {
+        Map<String, Object> chat = toChatBody(source, historyOf(source));
+        List<Map<String, Object>> messages = new ArrayList<>();
+        if (chat.get("messages") instanceof List<?> l) {
+            for (Object o : l) {
+                @SuppressWarnings("unchecked")
+                Map<String, Object> m = (Map<String, Object>) o;
+                messages.add(m);
+            }
+        }
+        List<Map<String, Object>> kept = new ArrayList<>();
+        for (Map<String, Object> m : messages) {
+            if ("user".equals(m.get("role"))) {
+                Map<String, Object> item = new LinkedHashMap<>();
+                item.put("type", "message");
+                item.put("id", newId("msg_"));
+                item.put("status", "completed");
+                item.put("role", "user");
+                item.put("content", List.of(Map.of("type", "input_text", "text", String.valueOf(m.get("content")))));
+                kept.add(item);
+            }
+        }
+        messages.add(msg("user", instructions != null && !instructions.isBlank() ? instructions + "\n\n" + COMPACT_PROMPT : COMPACT_PROMPT));
+        Map<String, Object> ask = new LinkedHashMap<>(chat);
+        ask.put("messages", messages);
+        ask.remove("tools");
+        ask.remove("tool_choice");
+        LlmChatResponse r = gateway.chat(OpenAiController.toChatRequest(ask, headers));
+        usageOut[0] = r.getUsage();
+        String summary = r.getChoices() == null || r.getChoices().isEmpty() || r.getChoices().get(0).getMessage() == null
+                || r.getChoices().get(0).getMessage().getContent() == null ? "" : r.getChoices().get(0).getMessage().getContent();
+        List<Map<String, Object>> output = new ArrayList<>(kept);
+        Map<String, Object> compaction = new LinkedHashMap<>();
+        compaction.put("type", "compaction");
+        compaction.put("id", newId("cmp_"));
+        compaction.put("encrypted_content", summary);
+        output.add(compaction);
+        return output;
+    }
+
+    /** {@code compact_threshold} of a {@code context_management} compaction entry, or null. */
+    private static Integer compactThreshold(Map<String, Object> body) {
+        if (body.get("context_management") instanceof List<?> l) {
+            for (Object o : l) {
+                if (o instanceof Map<?, ?> m && "compaction".equals(m.get("type")) && m.get("compact_threshold") instanceof Number n) {
+                    return n.intValue();
+                }
+            }
+        }
+        return null;
+    }
+
+    /**
+     * Server-side compaction: when the prompt is past {@code compact_threshold} tokens, the context is summarised first, the
+     * request runs on the compacted input and the {@code compaction} item leads the output. Streamed, background and
+     * conversation requests are handled (a conversation is compacted in place).
+     */
+    private Mono<ResponseEntity<Object>> withCompaction(Map<String, Object> body, Map<String, String> headers, int threshold) {
+        String convId = conversationId(body);
+        if (convId != null && body.get("previous_response_id") != null) {
+            throw new OpenAiController.OpenAiBadRequest("use either 'previous_response_id' or 'conversation'", "conversation", null);
+        }
+        boolean background = Boolean.TRUE.equals(body.get("background"));
+        // a streamed call runs as a plain one and its answer is replayed as events (as the image_generation emulation does);
+        // a background + stream call keeps its stream: the background path replays the stored events
+        boolean stream = Boolean.TRUE.equals(body.get("stream")) && !background;
+        Map<String, Object> rest = new LinkedHashMap<>(body);
+        rest.remove("context_management");
+        if (stream) {
+            rest.put("stream", false);
+        }
+        List<Map<String, Object>> convHistory = convId != null ? conversationHistory(convId) : null;
+        LlmChatRequest req = OpenAiController.toChatRequest(toChatBody(rest, convHistory != null ? convHistory : historyOf(rest)), headers);
+        if (com.llmate.routing.ContextWindowCheck.estimateTokens(req, req.getModel()) <= threshold) {
+            return responses(rest, headers, false, false).map(entity -> asEvents(entity, stream, body));
+        }
+        Map<String, Object> source = new LinkedHashMap<>();
+        source.put("model", body.get("model"));
+        if (convHistory != null) {
+            // the conversation is what gets compacted; the request's own input stays as it is
+            source.put("input", convHistory);
+        } else {
+            if (body.get("input") != null) {
+                source.put("input", body.get("input"));
+            }
+            if (body.get("previous_response_id") != null) {
+                source.put("previous_response_id", body.get("previous_response_id"));
+            }
+        }
+        return Mono.fromCallable(() -> {
+            List<Map<String, Object>> compacted = compactItems(source, null, headers, new LlmUsage[1]);
+            Map<String, Object> next = new LinkedHashMap<>(rest);
+            if (convId != null) {
+                // the conversation now holds the compacted items; the run reads them as its history
+                var c = conversations.load(convId);
+                if (c.isPresent()) {
+                    c.get().items().clear();
+                    c.get().items().addAll(compacted);
+                    conversations.save(c.get());
+                }
+            } else {
+                next.put("input", compacted);
+                next.remove("previous_response_id");
+            }
+            if (background) {
+                // the stored response carries the item (the answer is built later, by the background run)
+                next.put(COMPACTION_KEY, compacted.get(compacted.size() - 1));
+            }
+            return Map.entry(next, compacted.get(compacted.size() - 1));
+        }).subscribeOn(reactor.core.scheduler.Schedulers.boundedElastic()).flatMap(e -> responses(e.getKey(), headers, false, false)
+                .map(entity -> {
+                    if (!background && entity.getBody() instanceof Map<?, ?> resp && resp.get("output") instanceof List<?> out) {
+                        Map<String, Object> copy = new LinkedHashMap<>();
+                        resp.forEach((k, v) -> copy.put(String.valueOf(k), v));
+                        List<Object> items = new ArrayList<>();
+                        items.add(e.getValue());
+                        items.addAll(out);
+                        copy.put("output", items);
+                        return asEvents(ResponseEntity.status(entity.getStatusCode()).headers(entity.getHeaders()).<Object>body(copy),
+                                stream, body);
+                    }
+                    return entity;
+                }));
+    }
+
+    /** Private request key: the compaction item a background response leads its output with. */
+    static final String COMPACTION_KEY = "x_llmate_compaction";
+
+    @SuppressWarnings("unchecked")
+    private static ResponseEntity<Object> asEvents(ResponseEntity<Object> entity, boolean stream, Map<String, Object> request) {
+        if (!stream || !(entity.getBody() instanceof Map<?, ?> resp) || !entity.getStatusCode().is2xxSuccessful()) {
+            return entity;
+        }
+        Map<String, Object> echoed = new LinkedHashMap<>((Map<String, Object>) resp);
+        echoed.put("stream", true);
+        return ResponseEntity.ok().contentType(MediaType.TEXT_EVENT_STREAM)
+                .<Object>body(OpenAiController.withObfuscation(replay(echoed), request));
+    }
+
     private ResponseStore.Entry entry(String id) {
         return entry(id, "response_id");
     }
@@ -2952,6 +3133,14 @@ public class OpenAiResponsesController {
         return m;
     }
 
+    @SuppressWarnings("unchecked")
+    private static List<Map<String, Object>> withLead(Map<?, ?> lead, List<Map<String, Object>> output) {
+        List<Map<String, Object>> all = new ArrayList<>();
+        all.add((Map<String, Object>) lead);
+        all.addAll(output);
+        return all;
+    }
+
     /** The {@code response} object: request echo plus {@code output} and {@code usage}. */
     static Map<String, Object> response(Map<String, Object> req, String id, String model, long created, String status,
             String incompleteReason, List<Map<String, Object>> output, LlmUsage usage) {
@@ -2967,7 +3156,8 @@ public class OpenAiResponsesController {
         m.put("max_output_tokens", req.get("max_output_tokens"));
         m.put("max_tool_calls", req.get("max_tool_calls"));
         m.put("model", model != null ? model : req.get("model"));
-        m.put("output", output);
+        m.put("output", req.get(COMPACTION_KEY) instanceof Map<?, ?> cmp && output != null && !output.isEmpty()
+                ? withLead(cmp, output) : output);
         m.put("parallel_tool_calls", req.getOrDefault("parallel_tool_calls", true));
         m.put("previous_response_id", req.get("previous_response_id"));
         m.put("conversation", conversationId(req) == null ? null : Map.of("id", conversationId(req)));

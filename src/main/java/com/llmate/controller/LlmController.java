@@ -974,9 +974,11 @@ public class LlmController {
         body.setProviderOptions(opts);
     }
 
-    /** Folds the typed {@code tags}, {@code sessionId} and {@code priority} fields into {@code providerOptions}; explicit providerOptions win. */
+    /** Folds the typed {@code tags}, {@code sessionId}, {@code priority} and sampling (penalties, logprobs) fields into {@code providerOptions}; explicit providerOptions win. */
     static void applyTypedRoutingFields(ChatRequestDto body) {
-        if (body.getTags() == null && body.getSessionId() == null && body.getPriority() == null) {
+        if (body.getTags() == null && body.getSessionId() == null && body.getPriority() == null
+                && body.getFrequencyPenalty() == null && body.getPresencePenalty() == null && body.getLogprobs() == null
+                && body.getTopLogprobs() == null) {
             return;
         }
         Map<String, Object> opts = new LinkedHashMap<>();
@@ -989,6 +991,21 @@ public class LlmController {
         if (body.getPriority() != null) {
             opts.put("priority", body.getPriority());
         }
+        // typed sampling fields: same keys as the /v1 pass-through; an explicit providerOptions entry wins
+        Map<String, Object> typed = new LinkedHashMap<>();
+        if (body.getFrequencyPenalty() != null) {
+            typed.put("frequency_penalty", body.getFrequencyPenalty());
+        }
+        if (body.getPresencePenalty() != null) {
+            typed.put("presence_penalty", body.getPresencePenalty());
+        }
+        if (body.getLogprobs() != null) {
+            typed.put("logprobs", body.getLogprobs());
+        }
+        if (body.getTopLogprobs() != null) {
+            typed.put("top_logprobs", body.getTopLogprobs());
+        }
+        opts.putAll(typed);
         if (body.getProviderOptions() != null) {
             opts.putAll(body.getProviderOptions());
         }

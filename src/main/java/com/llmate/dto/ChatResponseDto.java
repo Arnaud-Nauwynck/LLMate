@@ -32,6 +32,12 @@ public class ChatResponseDto {
     private Double cost;
     /** Why generation stopped (e.g. "stop", "length", "tool_calls"), from the first choice; null when unknown. */
     private String finishReason;
+    /** Upstream {@code system_fingerprint} when the provider returned one; null otherwise. */
+    @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
+    private String systemFingerprint;
+    /** {@code logprobs} of the first choice as the upstream returned them; absent unless requested. */
+    @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
+    private java.util.Map<String, Object> logprobs;
     /** Routing outcome; present only when asked ({@code providerOptions.include_routing=true} or {@code llmate.routing.expose-decision}). */
     @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
     private java.util.Map<String, Object> routing;
@@ -77,7 +83,8 @@ public class ChatResponseDto {
                 r.firstContent(),
                 choices, usage, r.getCreatedAt(),
                 r.getServedBy(), r.getFallbackDepth(), r.getRetries(), r.getCost(),
-                r.getChoices().isEmpty() ? null : r.getChoices().get(0).getFinishReason(), null);
+                r.getChoices().isEmpty() ? null : r.getChoices().get(0).getFinishReason(),
+                r.getSystemFingerprint(), r.getChoices().isEmpty() ? null : r.getChoices().get(0).getLogprobs(), null);
     }
 
     @Data

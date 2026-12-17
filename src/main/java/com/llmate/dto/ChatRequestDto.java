@@ -39,4 +39,9 @@ public class ChatRequestDto {
         private java.util.Map<String, Object> cache;
         /** Ask for the routing summary: {@code routing} object on /chat, final {@code llmate-routing} event on streams. Same as {@code providerOptions.include_routing}. */
         private Boolean includeRouting;
+        /** Sampling penalties and logprobs; forwarded as {@code providerOptions.frequency_penalty / presence_penalty / logprobs / top_logprobs}, which win. */
+        private Double frequencyPenalty;
+        private Double presencePenalty;
+        private Boolean logprobs;
+        private Integer topLogprobs;
 }

@@ -55,5 +55,12 @@ public class LlmTranscriptionResponse {
     private double start;
     private double end;
     private String text;
+    /** Speaker label of a diarized transcription ({@code diarized_json}); null otherwise. */
+    @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
+    private String speaker;
+
+    public Segment(int id, double start, double end, String text) {
+      this(id, start, end, text, null);
+    }
   }
 }

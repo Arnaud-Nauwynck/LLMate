@@ -101,7 +101,9 @@ public final class OpenAiAudioTranslator {
     public LlmTranscriptionResponse transcribe(LlmTranscriptionRequest request) {
         String model = request.getModel() != null ? request.getModel() : "whisper-1";
         boolean whisper = model.toLowerCase(java.util.Locale.ROOT).startsWith("whisper");
-        return send("/audio/transcriptions", request, whisper ? "verbose_json" : "json", true);
+        // a diarizing model answers speaker labels only in diarized_json
+        boolean diarized = "diarized_json".equals(request.getResponseFormat());
+        return send("/audio/transcriptions", request, whisper ? "verbose_json" : diarized ? "diarized_json" : "json", true);
     }
 
     private LlmTranscriptionResponse send(String path, LlmTranscriptionRequest request, String fmt, boolean transcribe) {
@@ -352,6 +354,9 @@ public final class OpenAiAudioTranslator {
                 field(out, boundary, "timestamp_granularities[]", g);
             }
         }
+        if (transcribe && r.getExtraFields() != null) {
+            r.getExtraFields().forEach((k, vs) -> vs.forEach(v -> field(out, boundary, k, v)));
+        }
         String name = r.getAudioResource().getFilename() != null ? r.getAudioResource().getFilename() : "audio";
         out.write(("--" + boundary + crlf + "Content-Disposition: form-data; name=\"file\"; filename=\"" + name + "\""
                 + crlf + "Content-Type: application/octet-stream" + crlf + crlf).getBytes(StandardCharsets.UTF_8));
@@ -372,7 +377,7 @@ public final class OpenAiAudioTranslator {
 
     /** {@code language}: the fixed output language (translations), or null to read it from the answer. */
     static LlmTranscriptionResponse parse(String provider, String model, String fmt, String body, String language) {
-        if (!fmt.equals("json") && !fmt.equals("verbose_json")) {
+        if (!fmt.equals("json") && !fmt.equals("verbose_json") && !fmt.equals("diarized_json")) {
             return new LlmTranscriptionResponse(provider, model, body, language, null, null);
         }
         try {
@@ -400,6 +405,7 @@ public final class OpenAiAudioTranslator {
                                 .start(doubleOf(s.get("start")))
                                 .end(doubleOf(s.get("end")))
                                 .text(s.get("text") == null ? "" : s.get("text").toString())
+                                .speaker(s.get("speaker") == null ? null : s.get("speaker").toString())
                                 .build());
                     }
                 }

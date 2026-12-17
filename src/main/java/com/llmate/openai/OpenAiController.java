@@ -1057,13 +1057,13 @@ public class OpenAiController {
             jakarta.servlet.http.HttpServletRequest http,
             jakarta.servlet.http.HttpServletResponse httpResponse) throws java.io.IOException {
         String extra = Boolean.TRUE.equals(stream) ? "stream" : null;
-        for (String n : List.of("timestamp_granularities", "include", "chunking_strategy", "known_speaker_names",
-                "known_speaker_references", "keywords", "languages")) {
+        for (String n : List.of("keywords", "languages", "timestamp_granularities", "include", "chunking_strategy",
+                "known_speaker_names", "known_speaker_references")) {
             if (extra == null && (http.getParameter(n) != null || http.getParameter(n + "[]") != null)) {
                 extra = n;
             }
         }
-        if (extra != null && !"timestamp_granularities".equals(extra)) {
+        if (extra != null && !"timestamp_granularities".equals(extra) && !DIARIZATION_FIELDS.contains(extra)) {
             return forwardTranscription(http, httpResponse, model, extra, Boolean.TRUE.equals(stream), false);
         }
         if (extra == null) {
@@ -1076,13 +1076,41 @@ public class OpenAiController {
         if (forwarded != null) {
             return forwarded;
         }
+        // a field a passthrough deployment takes raw: the adapter forwards it as a multipart field of its own request
+        Map<String, List<String>> extras = diarizationFields(http);
         try {
-            return audioText(file, model, language, prompt, responseFormat, temperature, false, granularities);
+            return audioText(file, model, language, prompt, responseFormat, temperature, false, granularities, extras);
         } catch (com.llmate.exception.LlmNoProviderFoundException | com.llmate.exception.LlmNoDeploymentException
                 | UnsupportedOperationException e) {
-            throw new OpenAiBadRequest("'timestamp_granularities' is not supported on audio transcriptions of this model",
-                    "timestamp_granularities", "unsupported_parameter");
+            throw new OpenAiBadRequest("'" + extra + "' is not supported on audio transcriptions of this model",
+                    extra, "unsupported_parameter");
         }
+    }
+
+    /** Multipart fields the adapter forwards (diarization and logprobs extras of the transcription API). */
+    private static final Set<String> DIARIZATION_FIELDS = Set.of("include", "chunking_strategy", "known_speaker_names",
+            "known_speaker_references");
+
+    /** The diarization fields of the request, keyed by their OpenAI names (list fields as {@code name[]}). */
+    private static Map<String, List<String>> diarizationFields(jakarta.servlet.http.HttpServletRequest http) {
+        Map<String, List<String>> out = new LinkedHashMap<>();
+        for (String n : DIARIZATION_FIELDS) {
+            boolean list = !"chunking_strategy".equals(n);
+            for (String param : List.of(n, n + "[]")) {
+                String[] values = http.getParameterValues(param);
+                if (values == null) {
+                    continue;
+                }
+                List<String> kept = out.computeIfAbsent(list ? n + "[]" : n, k -> new ArrayList<>());
+                for (String v : values) {
+                    if (v != null && !v.isBlank()) {
+                        kept.add(v);
+                    }
+                }
+            }
+        }
+        out.values().removeIf(List::isEmpty);
+        return out;
     }
 
     /** The {@code timestamp_granularities[]} values (word, segment); a value of another name is refused. */
@@ -1185,6 +1213,12 @@ public class OpenAiController {
     private ResponseEntity<?> audioText(org.springframework.web.multipart.MultipartFile file, String model, String language,
             String prompt, String responseFormat, Float temperature, boolean translate, List<String> granularities)
             throws java.io.IOException {
+        return audioText(file, model, language, prompt, responseFormat, temperature, translate, granularities, null);
+    }
+
+    private ResponseEntity<?> audioText(org.springframework.web.multipart.MultipartFile file, String model, String language,
+            String prompt, String responseFormat, Float temperature, boolean translate, List<String> granularities,
+            Map<String, List<String>> extras) throws java.io.IOException {
         if (file == null || file.isEmpty()) {
             throw new OpenAiBadRequest("'file' is a required property", "file", "missing_required_parameter");
         }
@@ -1206,6 +1240,7 @@ public class OpenAiController {
         };
         var request = new LlmTranscriptionRequest(null, model, audio, language, prompt, fmt, temperature);
         request.setTimestampGranularities(granularities == null || granularities.isEmpty() ? null : granularities);
+        request.setExtraFields(extras == null || extras.isEmpty() ? null : extras);
         var meta = translate ? gateway.translateWithMeta(request, null, null, Set.of())
                 : gateway.transcribeWithMeta(request, null, null, Set.of());
         LlmTranscriptionResponse r = meta.value();
@@ -1240,7 +1275,7 @@ public class OpenAiController {
                 out.put("words", r.getWords());
             }
         } else if (fmt.equals("diarized_json") && r.getSegments() != null) {
-            // diarized_json: the segments the upstream returned (speaker labels are not carried by the model yet)
+            // diarized_json: the segments the upstream returned, with their speaker labels
             out.put("segments", r.getSegments());
         }
         return ok.contentType(MediaType.APPLICATION_JSON).body(out);

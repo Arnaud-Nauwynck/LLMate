@@ -1225,6 +1225,7 @@ public class LlmGateway {
                             modelOr(r, request.getModel()), request.getAudioResource(), request.getLanguage(),
                             request.getPrompt(), request.getResponseFormat(), request.getTemperature());
                     routed.setTimestampGranularities(request.getTimestampGranularities());
+                    routed.setExtraFields(request.getExtraFields());
                     return r.adapter().transcribe(routed);
                 });
     }

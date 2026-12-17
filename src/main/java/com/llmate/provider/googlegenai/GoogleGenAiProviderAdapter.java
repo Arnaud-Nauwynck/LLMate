@@ -172,6 +172,240 @@ public class GoogleGenAiProviderAdapter extends OpenAiCompatibleProviderAdapter 
         "data", java.util.Base64.getEncoder().encodeToString(u.bytes())));
   }
 
+  static final String DEFAULT_AUDIO_MODEL = "gemini-2.5-flash";
+  /** Gemini caps an inline request at 20 MB; base64 grows the audio by a third. */
+  static final int MAX_INLINE_AUDIO_BYTES = 14 * 1024 * 1024;
+  private static final java.util.Map<String, String> AUDIO_TYPES = java.util.Map.of("wav", "audio/wav", "mp3", "audio/mp3",
+      "mpeg", "audio/mp3", "mpga", "audio/mp3", "aiff", "audio/aiff", "aac", "audio/aac", "ogg", "audio/ogg",
+      "flac", "audio/flac", "m4a", "audio/mp4", "webm", "audio/webm");
+
+  /**
+   * Transcription on a Gemini model ({@code :generateContent} with the audio inline and an instruction). {@code json}
+   * and {@code text} ask for the plain transcript; {@code verbose_json}, {@code srt}, {@code vtt} and
+   * {@code diarized_json} ask for JSON segments (start/end in seconds, and the speaker for {@code diarized_json})
+   * through a response schema. Gemini's timestamps are approximate and it gives no word timestamps. The OpenAI
+   * {@code prompt} is passed as context, {@code temperature} as is. Audio over ~14 MB does not fit inline: it is
+   * uploaded through the Files API (resumable upload), referenced as {@code fileData}, and deleted after the call.
+   */
+  @Override
+  public com.llmate.model.LlmTranscriptionResponse transcribe(com.llmate.model.LlmTranscriptionRequest request) {
+    String lang = request.getLanguage();
+    String task = "Transcribe this audio verbatim, in the language that is spoken"
+        + (lang != null && !lang.isBlank() ? " (" + lang + ")" : "") + ".";
+    return audioCall(request, task, false);
+  }
+
+  /** Translation of the audio into English text, as {@link #transcribe} but with an instruction to translate. */
+  @Override
+  public com.llmate.model.LlmTranscriptionResponse translate(com.llmate.model.LlmTranscriptionRequest request) {
+    return audioCall(request, "Translate the speech in this audio into English and write the English text.", true);
+  }
+
+  private com.llmate.model.LlmTranscriptionResponse audioCall(com.llmate.model.LlmTranscriptionRequest request,
+      String task, boolean english) {
+    String m = request.getModel();
+    String model = m == null || m.isBlank() || m.startsWith("whisper") || m.startsWith("gpt-") ? DEFAULT_AUDIO_MODEL : m;
+    String fmt = request.getResponseFormat() == null ? "json" : request.getResponseFormat();
+    boolean segmented = java.util.Set.of("verbose_json", "srt", "vtt", "diarized_json").contains(fmt);
+    boolean diarize = "diarized_json".equals(fmt);
+    try {
+      byte[] audio = request.getAudioResource().getContentAsByteArray();
+      String mimeType = audioType(request.getAudioResource().getFilename());
+      UploadedFile uploaded = audio.length > MAX_INLINE_AUDIO_BYTES ? uploadFile(audio, mimeType) : null;
+      try {
+        StringBuilder instr = new StringBuilder(task);
+        if (segmented) {
+          instr.append(" Split it into segments of one or a few sentences, with the start and end time of each in seconds")
+              .append(diarize ? ", and label each speaker A, B, C... in order of first appearance." : ".")
+              .append(" Also give the ISO-639-1 code of the spoken language.");
+        } else {
+          instr.append(" Answer with the text only, without any comment, heading or timestamp.");
+        }
+        if (request.getPrompt() != null && !request.getPrompt().isBlank()) {
+          instr.append("\n\nContext (spelling of names and terms, preceding text): ").append(request.getPrompt());
+        }
+        java.util.Map<String, Object> gen = new java.util.LinkedHashMap<>();
+        if (request.getTemperature() != null) {
+          gen.put("temperature", request.getTemperature());
+        }
+        if (segmented) {
+          java.util.Map<String, Object> segProps = new java.util.LinkedHashMap<>();
+          segProps.put("start", java.util.Map.of("type", "NUMBER"));
+          segProps.put("end", java.util.Map.of("type", "NUMBER"));
+          segProps.put("text", java.util.Map.of("type", "STRING"));
+          java.util.List<String> req = new java.util.ArrayList<>(java.util.List.of("start", "end", "text"));
+          if (diarize) {
+            segProps.put("speaker", java.util.Map.of("type", "STRING"));
+            req.add("speaker");
+          }
+          gen.put("responseMimeType", "application/json");
+          gen.put("responseSchema", java.util.Map.of("type", "OBJECT",
+              "properties", java.util.Map.of("language", java.util.Map.of("type", "STRING"),
+                  "segments", java.util.Map.of("type", "ARRAY", "items",
+                      java.util.Map.of("type", "OBJECT", "properties", segProps, "required", req))),
+              "required", java.util.List.of("segments")));
+        }
+        java.util.Map<String, Object> body = new java.util.LinkedHashMap<>();
+        body.put("contents", java.util.List.of(java.util.Map.of("parts", java.util.List.of(
+            java.util.Map.of("text", instr.toString()),
+            uploaded != null
+                ? java.util.Map.of("fileData", java.util.Map.of("mimeType", mimeType, "fileUri", uploaded.uri()))
+                : java.util.Map.of("inlineData", java.util.Map.of("mimeType", mimeType,
+                    "data", java.util.Base64.getEncoder().encodeToString(audio)))))));
+        if (!gen.isEmpty()) {
+          body.put("generationConfig", gen);
+        }
+        var root = JSON.readTree(post(":generateContent", model, body));
+        return parseAudio(root, model, segmented, diarize, english ? "en" : request.getLanguage());
+      } finally {
+        if (uploaded != null) {
+          deleteFile(uploaded.name());
+        }
+      }
+    } catch (com.llmate.exception.LlmException ex) {
+      throw ex;
+    } catch (Exception ex) {
+      throw mapException(ex);
+    }
+  }
+
+  /** A file of the Files API: its resource name ({@code files/abc}) and its URI for {@code fileData}. */
+  record UploadedFile(String name, String uri) { }
+
+  /** Longest wait for an uploaded file to leave the PROCESSING state. */
+  static final java.time.Duration FILE_PROCESSING_WAIT = java.time.Duration.ofMinutes(5);
+
+  /**
+   * Resumable upload on {@code POST {root}/upload/v1beta/files}: a start request with the size and type gives the
+   * session URL in {@code x-goog-upload-url}, the bytes are sent there with {@code upload, finalize}; the file is then
+   * polled until it is ACTIVE.
+   */
+  UploadedFile uploadFile(byte[] data, String mimeType) throws Exception {
+    java.net.URI base = java.net.URI.create(nativeBase);
+    String root = base.getScheme() + "://" + base.getRawAuthority();
+    var client = java.net.http.HttpClient.newHttpClient();
+    var start = java.net.http.HttpRequest.newBuilder(java.net.URI.create(root + "/upload" + base.getRawPath() + "/files"))
+        .header("x-goog-api-key", apiKey).header("Content-Type", "application/json")
+        .header("X-Goog-Upload-Protocol", "resumable").header("X-Goog-Upload-Command", "start")
+        .header("X-Goog-Upload-Header-Content-Length", String.valueOf(data.length))
+        .header("X-Goog-Upload-Header-Content-Type", mimeType)
+        .POST(java.net.http.HttpRequest.BodyPublishers.ofString("{\"file\":{\"display_name\":\"llmate-audio\"}}")).build();
+    var started = client.send(start, java.net.http.HttpResponse.BodyHandlers.ofString());
+    check(started);
+    String session = started.headers().firstValue("x-goog-upload-url").orElseThrow(() -> new com.llmate.exception.LlmException(
+        com.llmate.exception.LlmErrorCode.LLM_BAD_REQUEST, "Google Files API returned no upload URL"));
+    var put = java.net.http.HttpRequest.newBuilder(java.net.URI.create(session)).header("x-goog-api-key", apiKey)
+        .header("X-Goog-Upload-Offset", "0").header("X-Goog-Upload-Command", "upload, finalize")
+        .POST(java.net.http.HttpRequest.BodyPublishers.ofByteArray(data)).build();
+    var done = client.send(put, java.net.http.HttpResponse.BodyHandlers.ofString());
+    check(done);
+    var file = JSON.readTree(done.body()).path("file");
+    String name = file.path("name").asText(null);
+    String uri = file.path("uri").asText(null);
+    if (name == null || uri == null) {
+      throw new com.llmate.exception.LlmException(com.llmate.exception.LlmErrorCode.LLM_BAD_REQUEST,
+          "Google Files API returned no file name or URI");
+    }
+    long deadline = System.nanoTime() + FILE_PROCESSING_WAIT.toNanos();
+    String state = file.path("state").asText("ACTIVE");
+    while ("PROCESSING".equals(state)) {
+      if (System.nanoTime() > deadline) {
+        deleteFile(name);
+        throw new com.llmate.exception.LlmException(com.llmate.exception.LlmErrorCode.LLM_TIMEOUT,
+            "Google file " + name + " still PROCESSING after " + FILE_PROCESSING_WAIT.toMinutes() + " minutes");
+      }
+      Thread.sleep(1000);
+      var get = java.net.http.HttpRequest.newBuilder(java.net.URI.create(nativeBase + "/" + name))
+          .header("x-goog-api-key", apiKey).GET().build();
+      var r = client.send(get, java.net.http.HttpResponse.BodyHandlers.ofString());
+      check(r);
+      state = JSON.readTree(r.body()).path("state").asText("ACTIVE");
+    }
+    if ("FAILED".equals(state)) {
+      deleteFile(name);
+      throw new com.llmate.exception.LlmException(com.llmate.exception.LlmErrorCode.LLM_BAD_REQUEST,
+          "Google could not process the uploaded audio (file state FAILED)");
+    }
+    return new UploadedFile(name, uri);
+  }
+
+  /** Best-effort delete of an uploaded file; Google expires files after 48 hours anyway. */
+  private void deleteFile(String name) {
+    try {
+      var del = java.net.http.HttpRequest.newBuilder(java.net.URI.create(nativeBase + "/" + name))
+          .header("x-goog-api-key", apiKey).DELETE().build();
+      java.net.http.HttpClient.newHttpClient().send(del, java.net.http.HttpResponse.BodyHandlers.discarding());
+    } catch (InterruptedException ex) {
+      Thread.currentThread().interrupt();
+    } catch (Exception ex) {
+      // left to expire
+    }
+  }
+
+  private static void check(java.net.http.HttpResponse<String> resp) {
+    if (resp.statusCode() >= 400) {
+      throw new org.springframework.web.client.HttpClientErrorException(
+          org.springframework.http.HttpStatusCode.valueOf(resp.statusCode()), resp.body());
+    }
+  }
+
+  com.llmate.model.LlmTranscriptionResponse parseAudio(com.fasterxml.jackson.databind.JsonNode root, String model,
+      boolean segmented, boolean diarize, String language) throws java.io.IOException {
+    StringBuilder out = new StringBuilder();
+    for (var part : root.path("candidates").path(0).path("content").path("parts")) {
+      if (part.has("text") && !part.path("thought").asBoolean(false)) {
+        out.append(part.path("text").asText());
+      }
+    }
+    if (out.isEmpty()) {
+      throw new com.llmate.exception.LlmException(com.llmate.exception.LlmErrorCode.LLM_BAD_REQUEST,
+          "Google returned no transcript (finishReason " + root.path("candidates").path(0).path("finishReason").asText("none") + ")");
+    }
+    com.llmate.model.LlmTranscriptionResponse.TokenUsage usage = null;
+    var um = root.path("usageMetadata");
+    if (um.has("promptTokenCount")) {
+      long audioTokens = 0;
+      for (var d : um.path("promptTokensDetails")) {
+        if ("AUDIO".equals(d.path("modality").asText())) {
+          audioTokens += d.path("tokenCount").asLong();
+        }
+      }
+      usage = new com.llmate.model.LlmTranscriptionResponse.TokenUsage(audioTokens,
+          um.path("promptTokenCount").asLong() - audioTokens,
+          um.path("candidatesTokenCount").asLong() + um.path("thoughtsTokenCount").asLong());
+    }
+    if (!segmented) {
+      return new com.llmate.model.LlmTranscriptionResponse(providerId(), model, out.toString().strip(), language, null,
+          java.util.List.of(), usage, null);
+    }
+    var json = JSON.readTree(out.toString());
+    java.util.List<com.llmate.model.LlmTranscriptionResponse.Segment> segments = new java.util.ArrayList<>();
+    StringBuilder text = new StringBuilder();
+    int i = 0;
+    for (var s : json.path("segments")) {
+      String t = s.path("text").asText().strip();
+      segments.add(new com.llmate.model.LlmTranscriptionResponse.Segment(i++, s.path("start").asDouble(),
+          s.path("end").asDouble(), t, diarize && s.hasNonNull("speaker") ? s.path("speaker").asText() : null));
+      if (!t.isEmpty()) {
+        text.append(text.isEmpty() ? "" : " ").append(t);
+      }
+    }
+    String lang = language != null && !language.isBlank() ? language : json.path("language").asText(null);
+    Double duration = segments.isEmpty() ? null : segments.get(segments.size() - 1).getEnd();
+    return new com.llmate.model.LlmTranscriptionResponse(providerId(), model, text.toString(), lang, duration,
+        segments, usage, null);
+  }
+
+  static String audioType(String filename) {
+    if (filename != null && filename.lastIndexOf('.') >= 0) {
+      String t = AUDIO_TYPES.get(filename.substring(filename.lastIndexOf('.') + 1).toLowerCase(java.util.Locale.ROOT));
+      if (t != null) {
+        return t;
+      }
+    }
+    return "audio/wav";
+  }
+
   private String post(String method, String model, Object body) throws java.io.IOException, InterruptedException {
     var http = java.net.http.HttpRequest.newBuilder(java.net.URI.create(nativeBase + "/models/" + model + method))
         .header("Content-Type", "application/json").header("x-goog-api-key", apiKey)
@@ -197,6 +431,6 @@ public class GoogleGenAiProviderAdapter extends OpenAiCompatibleProviderAdapter 
   @Override
   public Set<LlmCapability> capabilities() {
     return Set.of(LlmCapability.CHAT, LlmCapability.STREAMING, LlmCapability.TOOL_CALLING, LlmCapability.VISION, LlmCapability.JSON_MODE, LlmCapability.EMBEDDINGS,
-        LlmCapability.IMAGE_GENERATION);
+        LlmCapability.IMAGE_GENERATION, LlmCapability.AUDIO_TRANSCRIPTION);
   }
 }

@@ -234,13 +234,17 @@ public class OpenAiResponsesController {
                         "an emulated 'code_interpreter' is not supported with 'mcp', 'file_search' or 'image_generation'",
                         "tools", "unsupported_parameter");
             }
-            String memory = codeInterpreterMemory(body);
+            String owner = com.llmate.codeinterpreter.CodeInterpreterService.ownerOf(headers);
+            String[] ci = codeInterpreterContainer(body, owner);
+            String reuse = ci[0];
+            String memory = ci[1];
+            List<OpenAiFileFetcher.Fetched> uploads = codeInterpreterFiles(body, owner);
             if (Boolean.TRUE.equals(body.get("background"))) {
-                return backgroundTool(body, inputs, respId, () -> codeInterpreterRun(body, chatBody, headers, respId, memory,
-                        backgroundSaver(respId, saver)));
+                return backgroundTool(body, inputs, respId, () -> codeInterpreterRun(body, chatBody, headers, respId, owner, reuse,
+                        memory, uploads, backgroundSaver(respId, saver)));
             }
             if (stream) {
-                return Mono.fromCallable(() -> codeInterpreterRun(body, chatBody, headers, respId, memory, saver))
+                return Mono.fromCallable(() -> codeInterpreterRun(body, chatBody, headers, respId, owner, reuse, memory, uploads, saver))
                         .subscribeOn(reactor.core.scheduler.Schedulers.boundedElastic())
                         .map(entity -> {
                             @SuppressWarnings("unchecked")
@@ -249,7 +253,7 @@ public class OpenAiResponsesController {
                                     .<Object>body(OpenAiController.withObfuscation(replay(resp), body));
                         });
             }
-            return Mono.fromCallable(() -> codeInterpreterRun(body, chatBody, headers, respId, memory, saver))
+            return Mono.fromCallable(() -> codeInterpreterRun(body, chatBody, headers, respId, owner, reuse, memory, uploads, saver))
                     .subscribeOn(reactor.core.scheduler.Schedulers.boundedElastic());
         }
         if (emulateImage && hasImageGeneration(body)) {
@@ -698,6 +702,14 @@ public class OpenAiResponsesController {
         this.codeInterpreter = codeInterpreter;
     }
 
+    /** Reads the {@code file_ids} of an emulated {@code code_interpreter} (from {@code /v1/files}); null when off. */
+    private OpenAiFileFetcher fileFetcher;
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    public void setFileFetcher(OpenAiFileFetcher fileFetcher) {
+        this.fileFetcher = fileFetcher;
+    }
+
     static boolean hasCodeInterpreter(Map<String, Object> body) {
         return body.get("tools") instanceof List<?> l && l.stream().anyMatch(t -> t instanceof Map<?, ?> m && CODE_INTERPRETER.equals(m.get("type")));
     }
@@ -705,35 +717,37 @@ public class OpenAiResponsesController {
     /** Function tool standing in for {@code code_interpreter}: the model writes Python, LLMate runs it in the sandbox. */
     private static final Map<String, Object> CODE_INTERPRETER_TOOL = Map.of("type", "function", "function", Map.of(
             "name", CODE_INTERPRETER_FN,
-            "description", "Run Python code in a stateful sandbox (variables and files in /mnt/data persist between calls within"
-                    + " this response). There is no network access. Print results to see them; matplotlib figures are shown to"
-                    + " the user. Use it for calculations, data analysis and charts.",
+            "description", "Run Python code in a stateful sandbox (variables and files in /mnt/data persist between calls in"
+                    + " the same container). There is no network access. Print results to see them; matplotlib figures are shown to"
+                    + " the user. Use it for calculations, data analysis and charts. Save files meant for the user in /mnt/data and name"
+                    + " their path in the answer.",
             "parameters", Map.of("type", "object",
                     "properties", Map.of("code", Map.of("type", "string", "description", "The Python code to run.")),
                     "required", List.of("code"))));
 
     /**
-     * The container memory of the {@code code_interpreter} tool, after refusing what the sandbox does not offer: a container
-     * id (reuse), {@code file_ids}, a network allowlist (the sandbox has no egress), or more memory than {@code max-memory}.
+     * The container of the {@code code_interpreter} tool: {reused id or null, memory limit or null}. A container id must be a
+     * live container of the same owner (404 otherwise). Refuses what the sandbox does not offer: a network allowlist
+     * (the sandbox has no egress), or more memory than {@code max-memory}.
      */
-    private String codeInterpreterMemory(Map<String, Object> body) {
+    private String[] codeInterpreterContainer(Map<String, Object> body, String owner) {
         Map<?, ?> tool = ((List<?>) body.get("tools")).stream()
                 .filter(t -> t instanceof Map<?, ?> m && CODE_INTERPRETER.equals(m.get("type"))).map(t -> (Map<?, ?>) t)
                 .findFirst().orElseThrow();
         Object container = tool.get("container");
-        if (container instanceof String) {
-            throw new OpenAiController.OpenAiBadRequest("an emulated 'code_interpreter' does not reuse containers yet; use"
-                    + " \"container\": {\"type\": \"auto\"}", "tools", "unsupported_parameter");
+        if (container instanceof String id) {
+            try {
+                codeInterpreter.reuse(owner, id);
+            } catch (com.llmate.codeinterpreter.CodeInterpreterService.ContainerNotFoundException e) {
+                throw new OpenAiController.OpenAiNotFound(e.getMessage(), "tools");
+            }
+            return new String[] {id, codeInterpreter.memoryOf(id)};
         }
         if (!(container instanceof Map<?, ?> c)) {
-            return null;
+            return new String[] {null, null};
         }
         if (c.get("type") != null && !"auto".equals(c.get("type"))) {
             throw new OpenAiController.OpenAiBadRequest("code_interpreter container type must be 'auto'", "tools", "invalid_value");
-        }
-        if (c.get("file_ids") instanceof List<?> f && !f.isEmpty()) {
-            throw new OpenAiController.OpenAiBadRequest("an emulated 'code_interpreter' does not support 'file_ids' yet",
-                    "tools", "unsupported_parameter");
         }
         if (c.get("network_policy") instanceof Map<?, ?> np && !"disabled".equals(np.get("type"))) {
             throw new OpenAiController.OpenAiBadRequest("an emulated 'code_interpreter' has no network access; only"
@@ -745,12 +759,108 @@ public class OpenAiResponsesController {
                     + com.llmate.codeinterpreter.CodeInterpreterService.MEMORY_LIMITS + ", at most "
                     + codeInterpreter.config().getMaxMemory() + " on this gateway", "tools", "invalid_value");
         }
-        return memory;
+        return new String[] {null, memory};
+    }
+
+    /**
+     * The files ({@code container.file_ids}) to copy into the {@code code_interpreter} container, read before anything
+     * runs: an unknown file is a 404, and with no way to read files (no openai-passthrough deployment) a 400.
+     */
+    private List<OpenAiFileFetcher.Fetched> codeInterpreterFiles(Map<String, Object> body, String owner) {
+        Map<?, ?> tool = ((List<?>) body.get("tools")).stream()
+                .filter(t -> t instanceof Map<?, ?> m && CODE_INTERPRETER.equals(m.get("type"))).map(t -> (Map<?, ?>) t)
+                .findFirst().orElseThrow();
+        if (!(tool.get("container") instanceof Map<?, ?> c) || !(c.get("file_ids") instanceof List<?> ids) || ids.isEmpty()) {
+            return List.of();
+        }
+        if (fileFetcher == null) {
+            throw new OpenAiController.OpenAiBadRequest("an emulated 'code_interpreter' cannot read 'file_ids' here", "tools",
+                    "unsupported_parameter");
+        }
+        List<OpenAiFileFetcher.Fetched> out = new ArrayList<>();
+        for (Object id : ids) {
+            out.add(fileFetcher.fetch(owner, String.valueOf(id), codeInterpreter.config().getMaxFileBytes(), "tools"));
+        }
+        return out;
+    }
+
+    /** The chat request with the {@code llmate_python} tool telling the model which files the container holds. */
+    @SuppressWarnings("unchecked")
+    private static Map<String, Object> withContainerFiles(Map<String, Object> chatBody,
+            java.util.Collection<com.llmate.codeinterpreter.CodeInterpreterService.ContainerFile> files) {
+        if (files.isEmpty() || !(chatBody.get("tools") instanceof List<?> tools)) {
+            return chatBody;
+        }
+        StringBuilder note = new StringBuilder(" Files in the container:");
+        files.stream().limit(50).forEach(f -> note.append(' ').append(f.path()).append(" (").append(f.bytes()).append(" bytes)"));
+        if (files.size() > 50) {
+            note.append(" and ").append(files.size() - 50).append(" more");
+        }
+        List<Object> out = new ArrayList<>();
+        for (Object t : tools) {
+            if (t == CODE_INTERPRETER_TOOL) {
+                Map<String, Object> fn = new LinkedHashMap<>((Map<String, Object>) CODE_INTERPRETER_TOOL.get("function"));
+                fn.put("description", fn.get("description") + note.toString() + ".");
+                out.add(Map.of("type", "function", "function", fn));
+            } else {
+                out.add(t);
+            }
+        }
+        Map<String, Object> copy = new LinkedHashMap<>(chatBody);
+        copy.put("tools", out);
+        return copy;
+    }
+
+    /**
+     * {@code container_file_citation} annotations of the answer for the files the code wrote in this response, where
+     * the answer names them ({@code sandbox:/mnt/data/x}, the path, or the file name), on the first output_text.
+     */
+    @SuppressWarnings("unchecked")
+    private void citeContainerFiles(List<Map<String, Object>> output,
+            Map<String, com.llmate.codeinterpreter.CodeInterpreterService.ContainerFile> written) {
+        if (written.isEmpty()) {
+            return;
+        }
+        for (Map<String, Object> item : output) {
+            if (!"message".equals(item.get("type")) || !(item.get("content") instanceof List<?> content) || content.isEmpty()
+                    || !(content.get(0) instanceof Map<?, ?> part) || !"output_text".equals(part.get("type"))
+                    || !(part.get("text") instanceof String text)) {
+                continue;
+            }
+            List<Map<String, Object>> annotations = part.get("annotations") instanceof List<?> l
+                    ? new ArrayList<>((List<Map<String, Object>>) l) : new ArrayList<>();
+            for (var f : written.values()) {
+                int start = -1;
+                int len = 0;
+                for (String mention : List.of("sandbox:" + f.path(), f.path(), f.filename())) {
+                    start = text.indexOf(mention);
+                    if (start >= 0) {
+                        len = mention.length();
+                        break;
+                    }
+                }
+                if (start < 0) {
+                    continue;
+                }
+                Map<String, Object> a = new LinkedHashMap<>();
+                a.put("type", "container_file_citation");
+                a.put("container_id", f.containerId());
+                a.put("file_id", f.id());
+                a.put("filename", f.filename());
+                a.put("start_index", start);
+                a.put("end_index", start + len);
+                annotations.add(a);
+            }
+            annotations.sort(java.util.Comparator.comparingInt(a -> a.get("start_index") instanceof Number n ? n.intValue() : 0));
+            ((Map<String, Object>) part).put("annotations", annotations);
+            return;
+        }
     }
 
     /**
      * Emulated {@code code_interpreter} for models no wire deployment serves: the model gets the {@code llmate_python}
-     * function, each call runs in one sandbox container (created at the first call, destroyed at the end), its logs and
+     * function, each call runs in one sandbox container (the reused one, else created at the first call; it outlives the
+     * response until it expires, and its price is recorded as spend of the answering deployment), its logs and
      * images go back to the model, and the rounds repeat until the model answers, {@code max_tool_calls} executions were
      * made or {@code max-rounds} is reached (the answer is then asked for without the tool). Output = one
      * {@code code_interpreter_call} item per execution ({@code outputs} only with include
@@ -759,17 +869,32 @@ public class OpenAiResponsesController {
      */
     @SuppressWarnings("unchecked")
     private ResponseEntity<Object> codeInterpreterRun(Map<String, Object> body, Map<String, Object> chatBody,
-            Map<String, String> headers, String respId, String memory, Saver saver) {
+            Map<String, String> headers, String respId, String owner, String reuse, String memory,
+            List<OpenAiFileFetcher.Fetched> uploads, Saver saver) {
         Integer cap = maxToolCalls(body);
         int maxRounds = Math.max(1, codeInterpreter.config().getMaxRounds());
         boolean withOutputs = body.get("include") instanceof List<?> inc && inc.contains("code_interpreter_call.outputs");
         List<Map<String, Object>> messages = new ArrayList<>((List<Map<String, Object>>) chatBody.get("messages"));
         List<Map<String, Object>> output = new ArrayList<>();
         Set<String> custom = customToolNames(body);
-        String container = null;
+        String container = reuse;
+        List<String> createdHere = new ArrayList<>();
+        java.util.Set<String> used = new java.util.LinkedHashSet<>();
         LlmChatResponse last;
         int executed = 0;
+        boolean done = false;
+        Map<String, com.llmate.codeinterpreter.CodeInterpreterService.ContainerFile> written = new LinkedHashMap<>();
         try {
+            if (!uploads.isEmpty() && container == null) {
+                container = codeInterpreter.create(owner, memory);
+                createdHere.add(container);
+            }
+            for (OpenAiFileFetcher.Fetched f : uploads) {
+                codeInterpreter.addFile(owner, container, f.filename(), f.data());
+            }
+            if (container != null) {
+                chatBody = withContainerFiles(chatBody, codeInterpreter.filesByPath(container).values());
+            }
             for (int round = 0; ; round++) {
                 boolean toolsLeft = round < maxRounds && (cap == null || executed < cap);
                 Map<String, Object> chat;
@@ -789,8 +914,10 @@ public class OpenAiResponsesController {
                             .forEach(output::add);
                     break;
                 }
-                if (container == null) {
-                    container = codeInterpreter.create(memory);
+                if (container == null || !codeInterpreter.alive(container)) {
+                    // first call, or the container ended (timed-out execution, expiry): a new one
+                    container = codeInterpreter.create(owner, memory);
+                    createdHere.add(container);
                 }
                 for (LlmToolCall c : code) {
                     String src = pythonOf(c);
@@ -804,8 +931,22 @@ public class OpenAiResponsesController {
                     if (cap != null && executed >= cap) {
                         feedback = "Not run: the limit of tool calls for this response was reached.";
                     } else {
-                        var r = codeInterpreter.exec(container, src);
+                        if (!codeInterpreter.alive(container)) {
+                            container = codeInterpreter.create(owner, memory);
+                            createdHere.add(container);
+                        }
+                        var r = codeInterpreter.exec(owner, container, src);
+                        used.add(container);
                         executed++;
+                        if (!r.files().isEmpty()) {
+                            var known = codeInterpreter.filesByPath(container);
+                            r.files().forEach(f -> {
+                                var cf = known.get(f.path());
+                                if (cf != null) {
+                                    written.put(cf.id(), cf);
+                                }
+                            });
+                        }
                         output.add(codeInterpreterItem(container, src, r, withOutputs));
                         feedback = codeFeedback(r);
                     }
@@ -816,10 +957,27 @@ public class OpenAiResponsesController {
                     addItem(messages, out);
                 }
             }
+            done = true;
         } finally {
-            if (container != null) {
-                codeInterpreter.destroy(container);
+            if (!done) {
+                // the caller never learns these ids: do not leave them running
+                createdHere.forEach(id -> {
+                    try {
+                        codeInterpreter.destroy(id);
+                    } catch (RuntimeException e) {
+                        org.slf4j.LoggerFactory.getLogger(OpenAiResponsesController.class)
+                                .warn("could not destroy code_interpreter container {}: {}", id, e.getMessage());
+                    }
+                });
             }
+        }
+        citeContainerFiles(output, written);
+        // each container is paid once, by the first response that ran code in it (also one made with /v1/containers)
+        createdHere.forEach(used::add);
+        double price = codeInterpreter.config().getContainerPrice();
+        long charged = price > 0 ? used.stream().filter(codeInterpreter::charge).count() : 0;
+        if (charged > 0) {
+            gateway.recordSpendOfServed(last.getServedBy(), price * charged);
         }
         Map<String, Object> resp = response(body, respId, last.getModel(), seconds(last), "completed", null, output, last.getUsage());
         saver.save(resp, answerOf(output));
@@ -3501,6 +3659,18 @@ public class OpenAiResponsesController {
                 out.add(ev(seq, "response.web_search_call.in_progress", fields("item_id", id, "output_index", idx)));
                 out.add(ev(seq, "response.web_search_call.searching", fields("item_id", id, "output_index", idx)));
                 out.add(ev(seq, "response.web_search_call.completed", fields("item_id", id, "output_index", idx)));
+            }
+            case "code_interpreter_call" -> {
+                String code = item.get("code") == null ? "" : String.valueOf(item.get("code"));
+                pending.put("status", "in_progress");
+                pending.put("code", "");
+                pending.put("outputs", null);
+                out.add(ev(seq, "response.output_item.added", fields("output_index", idx, "item", pending)));
+                out.add(ev(seq, "response.code_interpreter_call.in_progress", fields("item_id", id, "output_index", idx)));
+                out.add(ev(seq, "response.code_interpreter_call_code.delta", fields("item_id", id, "output_index", idx, "delta", code)));
+                out.add(ev(seq, "response.code_interpreter_call_code.done", fields("item_id", id, "output_index", idx, "code", code)));
+                out.add(ev(seq, "response.code_interpreter_call.interpreting", fields("item_id", id, "output_index", idx)));
+                out.add(ev(seq, "response.code_interpreter_call.completed", fields("item_id", id, "output_index", idx)));
             }
             case "image_generation_call" -> {
                 pending.put("status", "in_progress");

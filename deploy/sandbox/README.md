@@ -3,7 +3,21 @@
 The image of the pods LLMate creates for the `code_interpreter` tool of `/v1/responses`
 (`llmate.code-interpreter.backend=kubernetes`, helm `codeInterpreter.enabled=true`).
 `executor.py` is the pod's only process: it keeps one Python namespace for the life of the container and answers
-`POST /exec` (Bearer token set by LLMate per pod) and `GET /healthz`.
+`POST /exec` (Bearer token set by LLMate per pod), the file routes under `/files` (same token; paths under
+`/mnt/data` only) and `GET /healthz`.
+
+LLMate serves the OpenAI containers API on top of it (`/v1/containers`, its files and their content, owned by the API
+key), copies `file_ids` into `/mnt/data` (from LLMate's own `/v1/files` store when the key uploaded them there, else read
+back from `/v1/files` of an `openai-passthrough` deployment: the one that created the file, else
+`llmate.openai-passthrough.default-model`), and adds `container_file_citation` annotations when the
+answer names a file the code wrote. Limits: `llmate.code-interpreter.max-file-bytes` (25 MB, as the multipart limit)
+and `max-files` (1000 listed per container).
+
+`/v1/files` is served by LLMate itself (in `llmate.store`, owned by the API key) when no `openai-passthrough` deployment
+is named for the request: no `x-llmate-model` header, no `model` part and no `default-model`. `llmate.files.mode`:
+`auto` (default), `native` (always the store) or `passthrough` (always forwarded); `llmate.files.max-bytes` (25 MB),
+`max-files-per-owner` (1000), `default-ttl-seconds` (30 days; `expires_after` overrides it). A container id LLMate does not know is forwarded to the passthrough
+deployment, so OpenAI containers stay reachable.
 
 ```bash
 podman build -t registry.example.com/llmate-sandbox:1 deploy/sandbox   # or docker build

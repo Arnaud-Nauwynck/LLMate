@@ -36,6 +36,9 @@ class ResponsesCodeInterpreterToolTest {
         final List<String> destroyed = new CopyOnWriteArrayList<>();
         final List<String> codes = new CopyOnWriteArrayList<>();
         ExecResult result = new ExecResult("4\n", List.of(), null, false);
+        /** Wall-clock milliseconds one execution takes (advances the test clock). */
+        long execMs;
+        java.util.concurrent.atomic.AtomicLong clock;
 
         @Override public String name() { return "fake"; }
         @Override public String create(String memoryLimit) {
@@ -43,11 +46,36 @@ class ResponsesCodeInterpreterToolTest {
             created.add(id);
             return id;
         }
+        /** Files of each container (path to bytes). */
+        final java.util.Map<String, java.util.Map<String, byte[]>> files = new java.util.concurrent.ConcurrentHashMap<>();
+        /** Files every execution writes (path to bytes), reported in its result. */
+        java.util.Map<String, byte[]> writes = java.util.Map.of();
+
         @Override public ExecResult exec(String containerId, String code, Duration timeout) {
             codes.add(code);
-            return result;
+            if (clock != null) {
+                clock.addAndGet(execMs);
+            }
+            if (writes.isEmpty()) {
+                return result;
+            }
+            List<FileInfo> written = new ArrayList<>();
+            writes.forEach((p, b) -> {
+                files.computeIfAbsent(containerId, k -> new java.util.concurrent.ConcurrentSkipListMap<>()).put(p, b);
+                written.add(new FileInfo(p, b.length));
+            });
+            return new ExecResult(result.logs(), result.pngImages(), result.error(), result.timedOut(), written);
         }
-        @Override public void destroy(String containerId) { destroyed.add(containerId); }
+        @Override public void destroy(String containerId) { destroyed.add(containerId); files.remove(containerId); }
+        @Override public List<FileInfo> listFiles(String id) {
+            return files.getOrDefault(id, java.util.Map.of()).entrySet().stream()
+                    .map(e -> new FileInfo(e.getKey(), e.getValue().length)).toList();
+        }
+        @Override public void writeFile(String id, String path, byte[] data) {
+            files.computeIfAbsent(id, k -> new java.util.concurrent.ConcurrentSkipListMap<>()).put(path, data);
+        }
+        @Override public byte[] readFile(String id, String path) { return files.getOrDefault(id, java.util.Map.of()).get(path); }
+        @Override public void deleteFile(String id, String path) { files.getOrDefault(id, new java.util.HashMap<>()).remove(path); }
     }
 
     /** With the tool, the model runs code until {@code callsBeforeAnswer} results came back; then (or without tools) it answers. */
@@ -74,6 +102,9 @@ class ResponsesCodeInterpreterToolTest {
     private final Adapter adapter = new Adapter();
     private final FakeSandbox sandbox = new FakeSandbox();
     private final Rig rig = new Rig().build();
+    private final java.util.concurrent.atomic.AtomicLong clock = new java.util.concurrent.atomic.AtomicLong(1_000_000);
+    private CodeInterpreterService service;
+    private com.llmate.gateway.LlmGateway gatewaySpy;
 
     private MockMvc mvc(boolean enabled) {
         rig.registry = new com.llmate.provider.ProviderRegistry(List.of(adapter));
@@ -81,11 +112,14 @@ class ResponsesCodeInterpreterToolTest {
         rig.gateway = new com.llmate.gateway.LlmGateway(rig.router, rig.registry, List.of(),
                 new com.llmate.memory.LlmChatMemoryService(), rig.props, new RetryPolicy(rig.props), RoutingMetrics.none(),
                 rig.sleeps::add, () -> 0.0);
-        var controller = new OpenAiResponsesController(rig.gateway);
+        gatewaySpy = org.mockito.Mockito.spy(rig.gateway);
+        var controller = new OpenAiResponsesController(gatewaySpy);
         if (enabled) {
             rig.props.getCodeInterpreter().setEnabled(true);
             rig.props.getCodeInterpreter().setBackend("fake");
-            controller.setCodeInterpreter(new CodeInterpreterService(rig.props, List.of(sandbox)));
+            sandbox.clock = clock;
+            service = new CodeInterpreterService(rig.props, List.of(sandbox), clock::get, false);
+            controller.setCodeInterpreter(service);
         }
         return MockMvcBuilders.standaloneSetup(controller).setControllerAdvice(new OpenAiExceptionHandler()).build();
     }
@@ -94,8 +128,16 @@ class ResponsesCodeInterpreterToolTest {
             + "\"container\":%s}]%s}";
 
     private static ResultActions run(MockMvc m, String body) throws Exception {
-        MvcResult res = m.perform(post("/v1/responses").contentType(MediaType.APPLICATION_JSON).content(body))
-                .andExpect(request().asyncStarted()).andReturn();
+        return run(m, body, null);
+    }
+
+    /** {@code key}: the Authorization header (the container owner), or none. */
+    private static ResultActions run(MockMvc m, String body, String key) throws Exception {
+        var req = post("/v1/responses").contentType(MediaType.APPLICATION_JSON).content(body);
+        if (key != null) {
+            req.header("Authorization", "Bearer " + key);
+        }
+        MvcResult res = m.perform(req).andExpect(request().asyncStarted()).andReturn();
         return m.perform(asyncDispatch(res));
     }
 
@@ -111,7 +153,11 @@ class ResponsesCodeInterpreterToolTest {
                 .andExpect(jsonPath("$.output[1].content[0].text").value("The answer is 4."))
                 .andExpect(jsonPath("$.output.length()").value(2));
         assertThat(sandbox.codes).containsExactly("print(2+2)");
-        assertThat(sandbox.destroyed).containsExactly("cntr_0_1g");
+        // the container outlives the response (reusable until it expires) and its price is spend of the answering deployment
+        assertThat(sandbox.destroyed).isEmpty();
+        assertThat(service.liveContainers()).isEqualTo(1);
+        org.mockito.Mockito.verify(gatewaySpy).recordSpendOfServed(org.mockito.ArgumentMatchers.anyString(),
+                org.mockito.ArgumentMatchers.eq(0.03));
         // the model saw the tool as a function and the sandbox's logs as its result
         assertThat(adapter.requests.get(0).getTools()).anySatisfy(t -> assertThat(t.toString()).contains("llmate_python"));
         assertThat(adapter.requests.get(1).getMessages()).anySatisfy(msg -> {
@@ -152,6 +198,78 @@ class ResponsesCodeInterpreterToolTest {
                 .andExpect(jsonPath("$.output[0].status").value("incomplete"));
         assertThat(adapter.requests.get(1).getMessages()).anySatisfy(msg -> assertThat(msg.getContent())
                 .isEqualTo("Execution stopped after 60 seconds."));
+        // the executor ends after a timeout: the container is gone
+        assertThat(sandbox.destroyed).containsExactly("cntr_0_1g");
+        assertThat(service.liveContainers()).isZero();
+    }
+
+    @Test
+    void aContainerIsReusedByItsOwnerOnlyAndOthersGet404() throws Exception {
+        MockMvc m = mvc(true);
+        run(m, BODY.formatted("{\"type\":\"auto\",\"memory_limit\":\"4g\"}", ""), "key-a").andExpect(status().isOk())
+                .andExpect(jsonPath("$.output[0].container_id").value("cntr_0_4g"));
+        run(m, BODY.formatted("\"cntr_0_4g\"", ""), "key-a").andExpect(status().isOk())
+                .andExpect(jsonPath("$.output[0].container_id").value("cntr_0_4g"));
+        assertThat(sandbox.created).containsExactly("cntr_0_4g");
+        assertThat(sandbox.codes).hasSize(2);
+        for (String other : new String[] {"key-b", null}) {
+            run(m, BODY.formatted("\"cntr_0_4g\"", ""), other).andExpect(status().isNotFound())
+                    .andExpect(jsonPath("$.error.param").value("tools"));
+        }
+        run(m, BODY.formatted("\"cntr_unknown\"", ""), "key-a").andExpect(status().isNotFound());
+        assertThat(sandbox.codes).hasSize(2);
+    }
+
+    @Test
+    void idleAndOldContainersExpire() throws Exception {
+        MockMvc m = mvc(true);
+        run(m, BODY.formatted("{\"type\":\"auto\"}", ""), "k").andExpect(status().isOk());
+        clock.addAndGet(1_199_000);
+        assertThat(service.reap()).isZero();
+        run(m, BODY.formatted("\"cntr_0_1g\"", ""), "k").andExpect(status().isOk());   // used: idle time starts again
+        clock.addAndGet(1_199_000);
+        assertThat(service.reap()).isZero();
+        clock.addAndGet(1_000);
+        assertThat(service.reap()).isEqualTo(1);
+        assertThat(sandbox.destroyed).containsExactly("cntr_0_1g");
+        run(m, BODY.formatted("\"cntr_0_1g\"", ""), "k").andExpect(status().isNotFound());
+
+        // max lifetime, however busy
+        rig.props.getCodeInterpreter().setMaxLifetimeSeconds(1800);
+        run(m, BODY.formatted("{\"type\":\"auto\"}", ""), "k").andExpect(status().isOk());
+        for (int i = 0; i < 3; i++) {
+            clock.addAndGet(600_000);
+            service.reap();
+        }
+        assertThat(sandbox.destroyed).containsExactly("cntr_0_1g", "cntr_1_1g");
+    }
+
+    @Test
+    void containerCapsPerKeyAndGlobalAreA429() throws Exception {
+        rig.props.getCodeInterpreter().setMaxContainersPerKey(1);
+        rig.props.getCodeInterpreter().setMaxContainers(2);
+        MockMvc m = mvc(true);
+        run(m, BODY.formatted("{\"type\":\"auto\"}", ""), "a").andExpect(status().isOk());
+        run(m, BODY.formatted("{\"type\":\"auto\"}", ""), "a").andExpect(status().isTooManyRequests())
+                .andExpect(jsonPath("$.error.message").value(org.hamcrest.Matchers.containsString("API key")));
+        run(m, BODY.formatted("\"cntr_0_1g\"", ""), "a").andExpect(status().isOk());       // reusing is fine
+        run(m, BODY.formatted("{\"type\":\"auto\"}", ""), "b").andExpect(status().isOk());
+        run(m, BODY.formatted("{\"type\":\"auto\"}", ""), "c").andExpect(status().isTooManyRequests())
+                .andExpect(jsonPath("$.error.message").value(org.hamcrest.Matchers.containsString("gateway")));
+        assertThat(service.liveContainers()).isEqualTo(2);
+    }
+
+    @Test
+    void sandboxSecondsPerMinuteIsA429UntilTheMinutePassed() throws Exception {
+        rig.props.getCodeInterpreter().setSandboxSecondsPerMinute(60);
+        sandbox.execMs = 40_000;
+        MockMvc m = mvc(true);
+        run(m, BODY.formatted("{\"type\":\"auto\"}", ""), "a").andExpect(status().isOk());
+        run(m, BODY.formatted("\"cntr_0_1g\"", ""), "a").andExpect(status().isOk());
+        run(m, BODY.formatted("\"cntr_0_1g\"", ""), "a").andExpect(status().isTooManyRequests());
+        run(m, BODY.formatted("{\"type\":\"auto\"}", ""), "b").andExpect(status().isOk());   // per key
+        clock.addAndGet(61_000);
+        run(m, BODY.formatted("\"cntr_0_1g\"", ""), "a").andExpect(status().isOk());
     }
 
     @Test
@@ -164,7 +282,7 @@ class ResponsesCodeInterpreterToolTest {
     @Test
     void refusesWhatTheSandboxDoesNotOffer() throws Exception {
         MockMvc m = mvc(true);
-        for (String container : List.of("\"cntr_abc\"", "{\"type\":\"auto\",\"file_ids\":[\"file-1\"]}",
+        for (String container : List.of("{\"type\":\"auto\",\"file_ids\":[\"file-1\"]}",
                 "{\"type\":\"auto\",\"network_policy\":{\"type\":\"allowlist\",\"allowed_domains\":[\"pypi.org\"]}}",
                 "{\"type\":\"auto\",\"memory_limit\":\"16g\"}")) {
             run(m, BODY.formatted(container, "")).andExpect(status().isBadRequest())
@@ -177,13 +295,13 @@ class ResponsesCodeInterpreterToolTest {
     @Test
     void serviceNeedsItsBackendAndCutsLongOutput() {
         rig.props.getCodeInterpreter().setBackend("kubernetes");
-        assertThatThrownBy(() -> new CodeInterpreterService(rig.props, List.of(sandbox)))
+        assertThatThrownBy(() -> new CodeInterpreterService(rig.props, List.of(sandbox), clock::get, false))
                 .isInstanceOf(IllegalStateException.class).hasMessageContaining("kubernetes");
         rig.props.getCodeInterpreter().setBackend("fake");
         rig.props.getCodeInterpreter().setMaxOutputChars(3);
         rig.props.getCodeInterpreter().setMaxImages(1);
         sandbox.result = new CodeSandbox.ExecResult("abcdef", new ArrayList<>(List.of("i1", "i2")), null, false);
-        var r = new CodeInterpreterService(rig.props, List.of(sandbox)).exec("c", "x");
+        var r = new CodeInterpreterService(rig.props, List.of(sandbox), clock::get, false).exec("c", "x");
         assertThat(r.logs()).startsWith("abc\n[output truncated");
         assertThat(r.pngImages()).containsExactly("i1");
     }

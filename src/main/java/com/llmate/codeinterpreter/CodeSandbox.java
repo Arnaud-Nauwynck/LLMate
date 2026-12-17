@@ -23,13 +23,53 @@ public interface CodeSandbox {
     void destroy(String containerId);
 
     /**
-     * The outcome of one execution: the combined stdout/stderr, the images the code displayed (PNG, base64), the error
-     * (exception text) when it failed, and whether it was stopped by the timeout.
+     * The containers the backend runs, also those another LLMate instance created (orphans are deleted by the expiry);
+     * null when the backend cannot list them.
      */
-    record ExecResult(String logs, List<String> pngImages, String error, boolean timedOut) {
+    default List<Listed> list() {
+        return null;
+    }
+
+    /** A container the backend runs and when it was created. */
+    record Listed(String id, java.time.Instant created) { }
+
+    /** The files under {@code /mnt/data} of a container. */
+    default List<FileInfo> listFiles(String containerId) {
+        throw new UnsupportedOperationException("the " + name() + " sandbox has no file access");
+    }
+
+    /** Writes a file ({@code path} under {@code /mnt/data}), creating its folders; replaces an existing one. */
+    default void writeFile(String containerId, String path, byte[] data) {
+        throw new UnsupportedOperationException("the " + name() + " sandbox has no file access");
+    }
+
+    /** The bytes of a file under {@code /mnt/data}, or null when there is none. */
+    default byte[] readFile(String containerId, String path) {
+        throw new UnsupportedOperationException("the " + name() + " sandbox has no file access");
+    }
+
+    /** Deletes a file under {@code /mnt/data}; a missing one is ignored. */
+    default void deleteFile(String containerId, String path) {
+        throw new UnsupportedOperationException("the " + name() + " sandbox has no file access");
+    }
+
+    /** A file of a container: its absolute path and size. */
+    record FileInfo(String path, long bytes) { }
+
+    /**
+     * The outcome of one execution: the combined stdout/stderr, the images the code displayed (PNG, base64), the error
+     * (exception text) when it failed, whether it was stopped by the timeout, and the files under {@code /mnt/data} it
+     * created or changed.
+     */
+    record ExecResult(String logs, List<String> pngImages, String error, boolean timedOut, List<FileInfo> files) {
         public ExecResult {
             logs = logs == null ? "" : logs;
             pngImages = pngImages == null ? List.of() : List.copyOf(pngImages);
+            files = files == null ? List.of() : List.copyOf(files);
+        }
+
+        public ExecResult(String logs, List<String> pngImages, String error, boolean timedOut) {
+            this(logs, pngImages, error, timedOut, List.of());
         }
     }
 }

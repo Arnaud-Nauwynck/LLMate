@@ -143,6 +143,36 @@ class ResponsesSpecContractTest {
         item.put("quality", "medium");
         item.put("size", "1024x1024");
         item.put("revised_prompt", "a cat");
+        List<JsonNode> events = replayed(item);
+        assertThat(types(events)).containsSubsequence("response.output_item.added", "response.image_generation_call.in_progress",
+                "response.image_generation_call.generating", "response.image_generation_call.completed",
+                "response.output_item.done");
+        events.forEach(ResponsesSpecContractTest::assertEvent);
+    }
+
+    @Test
+    void replayedCodeInterpreterCallEventsConform() {
+        Map<String, Object> item = new HashMap<>();
+        item.put("id", "ci_1");
+        item.put("type", "code_interpreter_call");
+        item.put("status", "completed");
+        item.put("code", "print(2 + 2)");
+        item.put("container_id", "cntr_1");
+        item.put("outputs", List.of(Map.of("type", "logs", "logs", "4\n")));
+        List<JsonNode> events = replayed(item);
+        assertThat(types(events)).containsSubsequence("response.output_item.added",
+                "response.code_interpreter_call.in_progress", "response.code_interpreter_call_code.delta",
+                "response.code_interpreter_call_code.done", "response.code_interpreter_call.interpreting",
+                "response.code_interpreter_call.completed", "response.output_item.done");
+        JsonNode added = events.stream().filter(e -> e.path("type").asText().equals("response.output_item.added")).findFirst().orElseThrow();
+        assertThat(added.path("item").path("status").asText()).isEqualTo("in_progress");
+        assertThat(added.path("item").path("code").asText()).isEmpty();
+        assertThat(events.stream().filter(e -> e.path("type").asText().equals("response.code_interpreter_call_code.done"))
+                .findFirst().orElseThrow().path("code").asText()).isEqualTo("print(2 + 2)");
+        events.forEach(ResponsesSpecContractTest::assertEvent);
+    }
+
+    private static List<JsonNode> replayed(Map<String, Object> item) {
         Map<String, Object> resp = new HashMap<>();
         resp.put("id", "resp_1");
         resp.put("object", "response");
@@ -164,13 +194,9 @@ class ResponsesSpecContractTest {
         resp.put("error", null);
         resp.put("incomplete_details", null);
         resp.put("usage", null);
-        List<JsonNode> events = OpenAiResponsesController.replayEvents(resp).stream()
+        return OpenAiResponsesController.replayEvents(resp).stream()
                 .map(e -> { try { return JSON.readTree(e.data()); } catch (Exception ex) { throw new IllegalStateException(ex); } })
                 .toList();
-        assertThat(types(events)).containsSubsequence("response.output_item.added", "response.image_generation_call.in_progress",
-                "response.image_generation_call.generating", "response.image_generation_call.completed",
-                "response.output_item.done");
-        events.forEach(ResponsesSpecContractTest::assertEvent);
     }
 
     private static List<String> types(List<JsonNode> events) {

@@ -32,9 +32,10 @@ redis:
   resources: {}
 # The code_interpreter tool of /v1/responses run by LLMate in sandbox pods (off by default).
 # Needs a RuntimeClass for gVisor (or Kata) on the cluster's sandbox nodes, and the image of deploy/sandbox.
-# Creates: the sandbox namespace, a ServiceAccount for LLMate with a Role limited to pods create/get/delete there,
+# Creates: the sandbox namespace, a ServiceAccount for LLMate with a Role limited to pods create/get/list/delete there,
 # a NetworkPolicy denying all egress (ingress only from LLMate on the executor port) and a ResourceQuota.
 # The CNI must enforce NetworkPolicy; set kubelet podPidsLimit on the sandbox nodes (see deploy/sandbox/README.md).
+# With several replicas, enable redis (or redis.externalUrl): containers are then shared by all replicas.
 codeInterpreter:
   enabled: false
   namespace: llmate-sandbox

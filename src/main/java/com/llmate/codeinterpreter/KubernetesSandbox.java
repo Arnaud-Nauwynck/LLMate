@@ -29,7 +29,7 @@ import org.springframework.stereotype.Component;
 
 /**
  * The {@code kubernetes} {@link CodeSandbox}: one pod per container in a dedicated namespace, created and deleted through
- * the API server's REST API with LLMate's service account (a Role allowing only pods create/get/delete there). The pod
+ * the API server's REST API with LLMate's service account (a Role allowing only pods create/get/list/delete there). The pod
  * runs the executor of {@code deploy/sandbox} and is reached on its pod IP with a per-pod random token; LLMate needs no
  * {@code pods/exec}. Every pod gets the hardening of the security design (LLMate_work-3lh.5): the gVisor RuntimeClass,
  * non-root, read-only root fs, all capabilities dropped, no privilege escalation, seccomp RuntimeDefault, no service
@@ -41,6 +41,8 @@ import org.springframework.stereotype.Component;
 public class KubernetesSandbox implements CodeSandbox {
 
     static final String APP_LABEL = "llmate-sandbox";
+    private static final String POD_PREFIX = "llmate-sbx-";
+    private static final java.util.regex.Pattern ID = java.util.regex.Pattern.compile("cntr_[0-9a-f]{32}");
     private static final System.Logger LOG = System.getLogger(KubernetesSandbox.class.getName());
     private static final ObjectMapper JSON = new ObjectMapper();
     private static final SecureRandom RANDOM = new SecureRandom();
@@ -84,7 +86,7 @@ public class KubernetesSandbox implements CodeSandbox {
     public String create(String memoryLimit) {
         String suffix = hex(16);
         String id = "cntr_" + suffix;
-        String podName = "llmate-sbx-" + suffix;
+        String podName = POD_PREFIX + suffix;
         String token = hex(32);
         String memory = MEMORY.getOrDefault(memoryLimit, "1Gi");
         send("POST", podsPath(), podSpec(podName, id, token, memory), 201);
@@ -100,7 +102,7 @@ public class KubernetesSandbox implements CodeSandbox {
 
     @Override
     public ExecResult exec(String containerId, String code, Duration timeout) {
-        Pod pod = pods.get(containerId);
+        Pod pod = pod(containerId);
         if (pod == null) {
             return new ExecResult("", List.of(), "the sandbox container " + containerId + " does not exist", false);
         }
@@ -118,7 +120,7 @@ public class KubernetesSandbox implements CodeSandbox {
             List<String> images = new ArrayList<>();
             r.path("images").forEach(i -> images.add(i.asText()));
             return new ExecResult(r.path("logs").asText(""), images, r.path("error").isTextual() ? r.path("error").asText() : null,
-                    r.path("timed_out").asBoolean(false));
+                    r.path("timed_out").asBoolean(false), files(r.path("files")));
         } catch (java.net.http.HttpTimeoutException e) {
             return new ExecResult("", List.of(), null, true);
         } catch (java.io.IOException e) {
@@ -131,11 +133,119 @@ public class KubernetesSandbox implements CodeSandbox {
     }
 
     @Override
+    public List<FileInfo> listFiles(String containerId) {
+        HttpResponse<byte[]> r = files(containerId, "GET", "/files", null, null);
+        try {
+            return files(JSON.readTree(r.body()).path("files"));
+        } catch (java.io.IOException e) {
+            throw new IllegalStateException("the sandbox answered a bad file list", e);
+        }
+    }
+
+    @Override
+    public void writeFile(String containerId, String path, byte[] data) {
+        files(containerId, "PUT", "/files", path, data);
+    }
+
+    @Override
+    public byte[] readFile(String containerId, String path) {
+        HttpResponse<byte[]> r = files(containerId, "GET", "/files/content", path, null);
+        return r.statusCode() == 404 ? null : r.body();
+    }
+
+    @Override
+    public void deleteFile(String containerId, String path) {
+        files(containerId, "DELETE", "/files", path, null);
+    }
+
+    private static List<FileInfo> files(JsonNode list) {
+        List<FileInfo> out = new ArrayList<>();
+        list.forEach(f -> out.add(new FileInfo(f.path("path").asText(), f.path("bytes").asLong())));
+        return out;
+    }
+
+    /** A file call to the executor of a container; 2xx or 404 is returned, anything else throws. */
+    private HttpResponse<byte[]> files(String containerId, String method, String route, String path, byte[] body) {
+        Pod pod = pod(containerId);
+        if (pod == null) {
+            throw new IllegalStateException("the sandbox container " + containerId + " is not running");
+        }
+        String query = path == null ? "" : "?path=" + java.net.URLEncoder.encode(path, java.nio.charset.StandardCharsets.UTF_8);
+        HttpRequest req = HttpRequest.newBuilder(URI.create("http://" + hostOf(pod.ip()) + ":" + cfg.getExecutorPort() + route + query))
+                .timeout(Duration.ofSeconds(120)).header("Authorization", "Bearer " + pod.token())
+                .method(method, body == null ? HttpRequest.BodyPublishers.noBody() : HttpRequest.BodyPublishers.ofByteArray(body))
+                .build();
+        try {
+            HttpResponse<byte[]> r = executor.send(req, HttpResponse.BodyHandlers.ofByteArray());
+            if (r.statusCode() / 100 != 2 && r.statusCode() != 404) {
+                throw new IllegalStateException("the sandbox answered HTTP " + r.statusCode() + " to " + method + " " + route + ": "
+                        + new String(r.body(), java.nio.charset.StandardCharsets.UTF_8));
+            }
+            return r;
+        } catch (java.io.IOException e) {
+            throw new IllegalStateException("the sandbox container " + containerId + " is not reachable: " + e.getMessage(), e);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new IllegalStateException("interrupted while calling the sandbox", e);
+        }
+    }
+
+    @Override
     public void destroy(String containerId) {
         Pod pod = pods.remove(containerId);
         if (pod != null) {
             deletePod(pod.name());
+        } else if (ID.matcher(containerId == null ? "" : containerId).matches()) {
+            // created by another LLMate instance: its pod name follows from the id
+            deletePod(POD_PREFIX + containerId.substring(5));
         }
+    }
+
+    /**
+     * The pod of a container: known here, or created by another LLMate instance (shared store), then read from the API
+     * (its IP, and the executor token from its spec; the Role allows get). Null when it is gone or not running.
+     */
+    private Pod pod(String containerId) {
+        Pod known = pods.get(containerId);
+        if (known != null || containerId == null || !ID.matcher(containerId).matches()) {
+            return known;
+        }
+        String podName = POD_PREFIX + containerId.substring(5);
+        JsonNode p;
+        try {
+            p = send("GET", podsPath() + "/" + podName, null, 200);
+        } catch (RuntimeException e) {
+            return null;
+        }
+        String ip = p.path("status").path("podIP").asText("");
+        String token = "";
+        for (JsonNode env : p.path("spec").path("containers").path(0).path("env")) {
+            if ("SANDBOX_TOKEN".equals(env.path("name").asText())) {
+                token = env.path("value").asText("");
+            }
+        }
+        if (!"Running".equals(p.path("status").path("phase").asText()) || ip.isEmpty() || token.isEmpty()
+                || !containerId.equals(p.path("metadata").path("labels").path("llmate.ai/container").asText())) {
+            return null;
+        }
+        Pod pod = new Pod(podName, ip, token);
+        pods.put(containerId, pod);
+        return pod;
+    }
+
+    /** The sandbox pods of the namespace (label {@code app=llmate-sandbox}; the Role allows list). */
+    @Override
+    public List<Listed> list() {
+        JsonNode r = send("GET", podsPath() + "?labelSelector=app%3D" + APP_LABEL, null, 200);
+        List<Listed> out = new ArrayList<>();
+        for (JsonNode item : r.path("items")) {
+            String id = item.path("metadata").path("labels").path("llmate.ai/container").asText("");
+            String ts = item.path("metadata").path("creationTimestamp").asText("");
+            if (!id.isEmpty()) {
+                out.add(new Listed(id, ts.isEmpty() ? java.time.Instant.EPOCH : java.time.Instant.parse(ts)));
+            }
+        }
+        return out;
     }
 
     /** The pod of a container: hardened as the security design asks. */

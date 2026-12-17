@@ -29,6 +29,7 @@ class KubernetesSandboxTest {
     private final List<String> apiCalls = new CopyOnWriteArrayList<>();
     private final List<String> apiAuth = new CopyOnWriteArrayList<>();
     private final List<JsonNode> created = new CopyOnWriteArrayList<>();
+    private final java.util.Set<String> deleted = java.util.concurrent.ConcurrentHashMap.newKeySet();
     private final List<String> execAuth = new CopyOnWriteArrayList<>();
     private final List<JsonNode> execBodies = new CopyOnWriteArrayList<>();
     private final AtomicInteger polls = new AtomicInteger();
@@ -67,12 +68,34 @@ class KubernetesSandboxTest {
             if ("POST".equals(ex.getRequestMethod())) {
                 created.add(JSON.readTree(in));
                 reply(ex, 201, "{}");
+            } else if ("GET".equals(ex.getRequestMethod()) && ex.getRequestURI().toString().contains("labelSelector")) {
+                var items = JSON.createArrayNode();
+                for (JsonNode c : created) {
+                    var item = c.deepCopy();
+                    ((com.fasterxml.jackson.databind.node.ObjectNode) item.get("metadata")).put("creationTimestamp", "2026-12-17T08:00:00Z");
+                    items.add(item);
+                }
+                reply(ex, 200, JSON.createObjectNode().set("items", items).toString());
             } else if ("GET".equals(ex.getRequestMethod())) {
-                // ready on the second poll
+                // ready on the second poll; the pod as created (metadata, spec) plus its status
                 boolean ready = polls.incrementAndGet() >= 2;
-                reply(ex, 200, "{\"status\":{\"phase\":\"" + podPhase + "\",\"podIP\":\"127.0.0.1\",\"conditions\":[{\"type\":\"Ready\","
-                        + "\"status\":\"" + (ready ? "True" : "False") + "\"}]}}");
+                String name = ex.getRequestURI().getPath().substring(ex.getRequestURI().getPath().lastIndexOf('/') + 1);
+                JsonNode pod = created.stream().filter(c -> name.equals(c.path("metadata").path("name").asText())).findFirst()
+                        .orElse(null);
+                if (pod == null || deleted.contains(name)) {
+                    reply(ex, 404, "{}");
+                    return;
+                }
+                var out = pod.deepCopy();
+                ((com.fasterxml.jackson.databind.node.ObjectNode) out).set("status", JSON.readTree("{\"phase\":\"" + podPhase
+                        + "\",\"podIP\":\"127.0.0.1\",\"conditions\":[{\"type\":\"Ready\",\"status\":\""
+                        + (ready ? "True" : "False") + "\"}]}"));
+                reply(ex, 200, out.toString());
             } else {
+                if ("DELETE".equals(ex.getRequestMethod())) {
+                    String path = ex.getRequestURI().getPath();
+                    deleted.add(path.substring(path.lastIndexOf('/') + 1));
+                }
                 reply(ex, 200, "{}");
             }
         });
@@ -95,8 +118,11 @@ class KubernetesSandboxTest {
         k.setImage("registry/llmate-sandbox@sha256:abc");
         k.setExecutorPort(executor.getAddress().getPort());
         k.setStartTimeoutSeconds(5);
+        this.props = props;
         return new KubernetesSandbox(props);
     }
+
+    private LlmateProperties props;
 
     @Test
     void createsAHardenedPodRunsCodeAndDeletesIt() throws Exception {
@@ -197,5 +223,91 @@ class KubernetesSandboxTest {
             Thread.interrupted();
         }
         assertThat(apiCalls).last().asString().startsWith("DELETE /api/v1/namespaces/sbx/pods/llmate-sbx-" + id.substring(5));
+    }
+
+    /** Another LLMate instance (shared store) runs code in, lists and deletes a pod it did not create (LLMate_work-3lh.5.7). */
+    @Test
+    void anotherInstanceFindsThePodThroughTheApi() throws Exception {
+        var first = sandbox("{\"logs\":\"hi\\n\",\"images\":[],\"error\":null,\"timed_out\":false}");
+        String id = first.create("1g");
+        String token = created.get(0).path("spec").path("containers").path(0).path("env").path(0).path("value").asText();
+        var other = new KubernetesSandbox(props);
+        assertThat(other.exec(id, "print('hi')", Duration.ofSeconds(5)).logs()).isEqualTo("hi\n");
+        assertThat(execAuth).last().isEqualTo("Bearer " + token);
+        assertThat(other.list()).extracting(CodeSandbox.Listed::id).containsExactly(id);
+        assertThat(apiCalls).anyMatch(c -> c.equals("GET /api/v1/namespaces/sbx/pods?labelSelector=app%3Dllmate-sandbox"));
+        assertThat(other.exec("cntr_" + "0".repeat(32), "x", Duration.ofSeconds(1)).error()).contains("does not exist");
+        other.destroy(id);
+        assertThat(apiCalls).last().isEqualTo("DELETE /api/v1/namespaces/sbx/pods/llmate-sbx-" + id.substring(5)
+                + "?gracePeriodSeconds=0");
+    }
+
+    /**
+     * Files in and out of a container through the real executor ({@code deploy/sandbox/executor.py}, run with python3;
+     * skipped without it): upload, list, read, delete, the files an execution wrote, and paths outside /mnt/data refused
+     * (LLMate_work-3lh.5.4).
+     */
+    @Test
+    void filesGoThroughTheRealExecutor() throws Exception {
+        org.junit.jupiter.api.Assumptions.assumeTrue(python3(), "python3 is not installed");
+        var s = sandbox("{}");
+        Path data = Files.createDirectories(tmp.resolve("data"));
+        int port;
+        try (var sock = new java.net.ServerSocket(0)) {
+            port = sock.getLocalPort();
+        }
+        var pb = new ProcessBuilder("python3", "-I", Path.of("deploy/sandbox/executor.py").toAbsolutePath().toString())
+                .redirectErrorStream(true).redirectOutput(tmp.resolve("executor.log").toFile());
+        pb.environment().put("SANDBOX_TOKEN", "tok");
+        pb.environment().put("SANDBOX_PORT", String.valueOf(port));
+        pb.environment().put("SANDBOX_DATA_DIR", data.toString());
+        Process py = pb.start();
+        try {
+            awaitPort(port);
+            // a pod another instance created: found through the API, with its token in the spec
+            String id = "cntr_" + "ab".repeat(16);
+            created.add(JSON.readTree("{\"metadata\":{\"name\":\"llmate-sbx-" + id.substring(5) + "\",\"labels\":{\"app\":"
+                    + "\"llmate-sandbox\",\"llmate.ai/container\":\"" + id + "\"}},\"spec\":{\"containers\":[{\"env\":"
+                    + "[{\"name\":\"SANDBOX_TOKEN\",\"value\":\"tok\"}]}]}}"));
+            polls.set(5);
+            props.getCodeInterpreter().getKubernetes().setExecutorPort(port);
+            var k = new KubernetesSandbox(props);
+            String root = data.toRealPath().toString();
+
+            k.writeFile(id, root + "/in.csv", "a,b\n1,2\n".getBytes(StandardCharsets.UTF_8));
+            assertThat(k.listFiles(id)).containsExactly(new CodeSandbox.FileInfo(root + "/in.csv", 8));
+            var r = k.exec(id, "open('" + root + "/out.txt', 'w').write(open('" + root + "/in.csv').read().upper())",
+                    Duration.ofSeconds(10));
+            assertThat(r.error()).isNull();
+            assertThat(r.files()).containsExactly(new CodeSandbox.FileInfo(root + "/out.txt", 8));
+            assertThat(new String(k.readFile(id, root + "/out.txt"), StandardCharsets.UTF_8)).isEqualTo("A,B\n1,2\n");
+            assertThat(k.readFile(id, root + "/missing")).isNull();
+            k.deleteFile(id, root + "/in.csv");
+            assertThat(k.listFiles(id)).extracting(CodeSandbox.FileInfo::path).containsExactly(root + "/out.txt");
+            assertThatThrownBy(() -> k.writeFile(id, root + "/../escape", new byte[] {1})).hasMessageContaining("HTTP 400");
+            assertThat(k.readFile(id, "/etc/passwd")).isNull();
+            assertThat(Files.exists(tmp.resolve("escape"))).isFalse();
+        } finally {
+            py.destroyForcibly();
+        }
+    }
+
+    private static boolean python3() {
+        try {
+            return new ProcessBuilder("python3", "--version").start().waitFor() == 0;
+        } catch (IOException | InterruptedException e) {
+            return false;
+        }
+    }
+
+    private static void awaitPort(int port) throws InterruptedException {
+        for (int i = 0; i < 100; i++) {
+            try (var c = new java.net.Socket("127.0.0.1", port)) {
+                return;
+            } catch (IOException e) {
+                Thread.sleep(50);
+            }
+        }
+        throw new IllegalStateException("the executor did not start");
     }
 }

@@ -50,6 +50,7 @@ public class LlmateProperties {
     private final McpConfig mcp = new McpConfig();
     private final WebSearchConfig websearch = new WebSearchConfig();
     private final CodeInterpreterConfig codeInterpreter = new CodeInterpreterConfig();
+    private final FilesConfig files = new FilesConfig();
     private final ModerationConfig moderation = new ModerationConfig();
     private List<ModelEntry> modelList = new ArrayList<>();
     /** Shared credential blocks ({@code llmate.credentials.<name>.api-key / base-url}) a model-list entry names with {@code credential-name}. */
@@ -449,6 +450,45 @@ public class LlmateProperties {
         public void setMaxImages(int v) { this.maxImages = v; }
         public String getMaxMemory() { return maxMemory; }
         public void setMaxMemory(String v) { this.maxMemory = v; }
+        /** A container unused this long is destroyed (OpenAI: 20 minutes). */
+        private int idleTimeoutSeconds = 1200;
+        /** A container is destroyed this long after its creation, used or not (keep the backend's own cap at least as long). */
+        private int maxLifetimeSeconds = 3600;
+        /** Live containers per API key (Authorization header; requests without one share a single owner). 0 = no cap. */
+        private int maxContainersPerKey = 10;
+        /** Live containers in all. 0 = no cap. */
+        private int maxContainers = 100;
+        /** Execution seconds a key may use per rolling minute (wall clock); past it new executions are a 429. 0 = no cap. */
+        private int sandboxSecondsPerMinute = 300;
+        /**
+         * Price of one container session (OpenAI: 0.03 USD), recorded once per container as spend of the deployment that
+         * answered the first response running code in it (also for containers made with {@code /v1/containers}).
+         */
+        private double containerPrice = 0.03;
+        /** Puts the code text in the audit log (otherwise its size and SHA-256 only). */
+        private boolean logCode;
+        public int getIdleTimeoutSeconds() { return idleTimeoutSeconds; }
+        public void setIdleTimeoutSeconds(int v) { this.idleTimeoutSeconds = v; }
+        public int getMaxLifetimeSeconds() { return maxLifetimeSeconds; }
+        public void setMaxLifetimeSeconds(int v) { this.maxLifetimeSeconds = v; }
+        public int getMaxContainersPerKey() { return maxContainersPerKey; }
+        public void setMaxContainersPerKey(int v) { this.maxContainersPerKey = v; }
+        public int getMaxContainers() { return maxContainers; }
+        public void setMaxContainers(int v) { this.maxContainers = v; }
+        public int getSandboxSecondsPerMinute() { return sandboxSecondsPerMinute; }
+        public void setSandboxSecondsPerMinute(int v) { this.sandboxSecondsPerMinute = v; }
+        public double getContainerPrice() { return containerPrice; }
+        public void setContainerPrice(double v) { this.containerPrice = v; }
+        public boolean isLogCode() { return logCode; }
+        public void setLogCode(boolean v) { this.logCode = v; }
+        /** Largest file copied into or read out of a container (uploads, {@code file_ids}, file content), in bytes. */
+        private long maxFileBytes = 25L * 1024 * 1024;
+        /** Files a container lists (the API and the files an execution reports). */
+        private int maxFiles = 1000;
+        public long getMaxFileBytes() { return maxFileBytes; }
+        public void setMaxFileBytes(long v) { this.maxFileBytes = v; }
+        public int getMaxFiles() { return maxFiles; }
+        public void setMaxFiles(int v) { this.maxFiles = v; }
         private final KubernetesSandboxConfig kubernetes = new KubernetesSandboxConfig();
         public KubernetesSandboxConfig getKubernetes() { return kubernetes; }
     }
@@ -502,6 +542,34 @@ public class LlmateProperties {
         public void setStartTimeoutSeconds(int v) { this.startTimeoutSeconds = v; }
         public int getMaxLifetimeSeconds() { return maxLifetimeSeconds; }
         public void setMaxLifetimeSeconds(int v) { this.maxLifetimeSeconds = v; }
+    }
+
+    public FilesConfig getFiles() {
+        return files;
+    }
+
+    /**
+     * LLMate's own {@code /v1/files} store ({@code llmate.files.*}), in the shared store: used when no
+     * {@code openai-passthrough} deployment can be named for the request ({@code auto}), always ({@code native}) or never
+     * ({@code passthrough}: {@code /v1/files} is forwarded as before).
+     */
+    public static class FilesConfig {
+        /** {@code auto} (default), {@code native} or {@code passthrough}. */
+        private String mode = "auto";
+        /** Largest file accepted, in bytes (stored base64 in the shared store). */
+        private long maxBytes = 25L * 1024 * 1024;
+        /** Files kept per API key; an upload past it is a 400. */
+        private int maxFilesPerOwner = 1000;
+        /** Lifetime of a file uploaded without {@code expires_after}, in seconds (default 30 days). */
+        private long defaultTtlSeconds = 30L * 24 * 3600;
+        public String getMode() { return mode; }
+        public void setMode(String v) { this.mode = v; }
+        public long getMaxBytes() { return maxBytes; }
+        public void setMaxBytes(long v) { this.maxBytes = v; }
+        public int getMaxFilesPerOwner() { return maxFilesPerOwner; }
+        public void setMaxFilesPerOwner(int v) { this.maxFilesPerOwner = v; }
+        public long getDefaultTtlSeconds() { return defaultTtlSeconds; }
+        public void setDefaultTtlSeconds(long v) { this.defaultTtlSeconds = v; }
     }
 
     public OpenAiPassthroughConfig getOpenaiPassthrough() {

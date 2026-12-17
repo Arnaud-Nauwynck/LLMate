@@ -14,7 +14,7 @@ import java.util.Map;
 /** OpenAI-shaped errors, scoped to the /v1 controllers (the native API keeps {@code ErrorDto}). Highest precedence: without it the unscoped
  * GlobalExceptionHandler can win the tie (LLMate_work-o8q). */
 @org.springframework.core.annotation.Order(org.springframework.core.Ordered.HIGHEST_PRECEDENCE)
-@RestControllerAdvice(assignableTypes = {OpenAiController.class, OpenAiModelInfoController.class, OpenAiPassthroughController.class, OpenAiResponsesController.class, OpenAiConversationsController.class, OpenAiCompletionsController.class, OpenAiImageEditsController.class, OpenAiStoredCompletionsController.class})
+@RestControllerAdvice(assignableTypes = {OpenAiController.class, OpenAiModelInfoController.class, OpenAiPassthroughController.class, OpenAiResponsesController.class, OpenAiConversationsController.class, OpenAiCompletionsController.class, OpenAiImageEditsController.class, OpenAiStoredCompletionsController.class, OpenAiContainersController.class, OpenAiFilesController.class})
 public class OpenAiExceptionHandler {
 
     private static final Logger log = LoggerFactory.getLogger(OpenAiExceptionHandler.class);

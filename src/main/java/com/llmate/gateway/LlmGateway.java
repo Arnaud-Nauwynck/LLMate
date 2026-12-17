@@ -1321,6 +1321,23 @@ public class LlmGateway {
     }
 
     private OpResult<LlmModerationResponse> moderateUncached(LlmModerationRequest request, Integer numRetries, Double timeout, Set<String> tags) {
+        String judge = props.getModeration().getFallbackModel();
+        if (judge == null || judge.isBlank() || request.getInput() == null) {
+            return moderateNative(request, numRetries, timeout, tags);
+        }
+        try {
+            return moderateNative(request, numRetries, timeout, tags);
+        } catch (UnsupportedOperationException noNative) {
+            long t0 = System.currentTimeMillis();
+            LlmChatResponse reply = chat(ModerationJudge.request(judge, request.getInput()));
+            String text = reply.getChoices() == null || reply.getChoices().isEmpty() ? null
+                    : reply.getChoices().get(0).getMessage().getContent();
+            LlmModerationResponse mod = ModerationJudge.parse(text, judge);
+            return new OpResult<>(mod, "moderation-judge:" + judge, 0, 0, List.of(), judge, System.currentTimeMillis() - t0);
+        }
+    }
+
+    private OpResult<LlmModerationResponse> moderateNative(LlmModerationRequest request, Integer numRetries, Double timeout, Set<String> tags) {
         return nonChat.callOpMeta(LlmCapability.MODERATION, request.getProvider(), request.getModel(), numRetries, timeout, tags, r -> {
             LlmModerationRequest routed = new LlmModerationRequest(r.resolvedProvider(),
                     modelOr(r, request.getModel()), request.getInput(), request.getInputParts());

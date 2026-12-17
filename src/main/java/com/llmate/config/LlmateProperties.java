@@ -49,6 +49,7 @@ public class LlmateProperties {
     private final OpenAiPassthroughConfig openaiPassthrough = new OpenAiPassthroughConfig();
     private final McpConfig mcp = new McpConfig();
     private final WebSearchConfig websearch = new WebSearchConfig();
+    private final ModerationConfig moderation = new ModerationConfig();
     private List<ModelEntry> modelList = new ArrayList<>();
     /** Shared credential blocks ({@code llmate.credentials.<name>.api-key / base-url}) a model-list entry names with {@code credential-name}. */
     private Map<String, Credential> credentials = new HashMap<>();
@@ -362,6 +363,21 @@ public class LlmateProperties {
         public void setUrl(String v) { this.url = v; }
         public java.util.Map<String, String> getHeaders() { return headers; }
         public void setHeaders(java.util.Map<String, String> v) { this.headers = v; }
+    }
+
+    public ModerationConfig getModeration() {
+        return moderation;
+    }
+
+    /**
+     * Moderation fallback ({@code llmate.moderation.*}): when the requested model has no native moderation endpoint, the
+     * text is judged by this chat model ({@code fallback-model}: an LLM-as-judge or a Llama Guard deployment) and its
+     * verdict is mapped onto the OpenAI category names. Empty = no fallback (such a call answers 400 as before).
+     */
+    public static class ModerationConfig {
+        private String fallbackModel;
+        public String getFallbackModel() { return fallbackModel; }
+        public void setFallbackModel(String v) { this.fallbackModel = v; }
     }
 
     public WebSearchConfig getWebsearch() {

@@ -49,6 +49,7 @@ public class LlmateProperties {
     private final OpenAiPassthroughConfig openaiPassthrough = new OpenAiPassthroughConfig();
     private final McpConfig mcp = new McpConfig();
     private final WebSearchConfig websearch = new WebSearchConfig();
+    private final CodeInterpreterConfig codeInterpreter = new CodeInterpreterConfig();
     private final ModerationConfig moderation = new ModerationConfig();
     private List<ModelEntry> modelList = new ArrayList<>();
     /** Shared credential blocks ({@code llmate.credentials.<name>.api-key / base-url}) a model-list entry names with {@code credential-name}. */
@@ -409,6 +410,98 @@ public class LlmateProperties {
         public void setMaxResults(int v) { this.maxResults = v; }
         public int getTimeoutSeconds() { return timeoutSeconds; }
         public void setTimeoutSeconds(int v) { this.timeoutSeconds = v; }
+    }
+
+    public CodeInterpreterConfig getCodeInterpreter() {
+        return codeInterpreter;
+    }
+
+    /**
+     * The {@code code_interpreter} tool of {@code /v1/responses} run by LLMate in a sandbox ({@code llmate.code-interpreter.*}),
+     * for models no openai-passthrough deployment serves. Off by default; code never runs in the LLMate process.
+     */
+    public static class CodeInterpreterConfig {
+        /** Turns the emulation on; without it the tool is forwarded to an openai-passthrough deployment or refused. */
+        private boolean enabled;
+        /** Name of the {@link com.llmate.codeinterpreter.CodeSandbox} backend (e.g. {@code kubernetes}). */
+        private String backend;
+        /** Wall-clock limit of one execution, in seconds. */
+        private int execTimeoutSeconds = 60;
+        /** Model rounds of one response (each may run code); the answer is then asked for without the tool. */
+        private int maxRounds = 8;
+        /** Characters of stdout/stderr kept per execution (the rest is cut, with a marker). */
+        private int maxOutputChars = 65536;
+        /** Images kept per execution. */
+        private int maxImages = 4;
+        /** Largest container memory a request may ask for ({@code 1g}, {@code 4g}, {@code 16g} or {@code 64g}). */
+        private String maxMemory = "4g";
+        public boolean isEnabled() { return enabled; }
+        public void setEnabled(boolean v) { this.enabled = v; }
+        public String getBackend() { return backend; }
+        public void setBackend(String v) { this.backend = v; }
+        public int getExecTimeoutSeconds() { return execTimeoutSeconds; }
+        public void setExecTimeoutSeconds(int v) { this.execTimeoutSeconds = v; }
+        public int getMaxRounds() { return maxRounds; }
+        public void setMaxRounds(int v) { this.maxRounds = v; }
+        public int getMaxOutputChars() { return maxOutputChars; }
+        public void setMaxOutputChars(int v) { this.maxOutputChars = v; }
+        public int getMaxImages() { return maxImages; }
+        public void setMaxImages(int v) { this.maxImages = v; }
+        public String getMaxMemory() { return maxMemory; }
+        public void setMaxMemory(String v) { this.maxMemory = v; }
+        private final KubernetesSandboxConfig kubernetes = new KubernetesSandboxConfig();
+        public KubernetesSandboxConfig getKubernetes() { return kubernetes; }
+    }
+
+    /**
+     * The {@code kubernetes} code_interpreter backend ({@code llmate.code-interpreter.kubernetes.*}): one pod per container in
+     * a dedicated namespace, under a gVisor RuntimeClass, reached on the executor port of its pod IP.
+     */
+    public static class KubernetesSandboxConfig {
+        /** API server URL; empty = in-cluster ({@code https://$KUBERNETES_SERVICE_HOST:$KUBERNETES_SERVICE_PORT}). */
+        private String apiServer;
+        /** Bearer token file of LLMate's service account (re-read on each call: tokens rotate). */
+        private String tokenFile = "/var/run/secrets/kubernetes.io/serviceaccount/token";
+        /** CA bundle of the API server; ignored when the file does not exist. */
+        private String caFile = "/var/run/secrets/kubernetes.io/serviceaccount/ca.crt";
+        /** Namespace of the sandbox pods (only pods there may be created by LLMate's Role). */
+        private String namespace = "llmate-sandbox";
+        /** Sandbox image (deploy/sandbox), best pinned by digest. */
+        private String image = "llmate-sandbox:latest";
+        /** RuntimeClass giving user-space kernel isolation ({@code gvisor} or a Kata class); never empty in production. */
+        private String runtimeClassName = "gvisor";
+        /** Port of the executor in the pod. */
+        private int executorPort = 8080;
+        /** CPU limit of a sandbox pod. */
+        private String cpu = "1";
+        /** Size of the writable {@code /mnt/data} volume. */
+        private String dataSize = "1Gi";
+        /** Seconds to wait for a new pod to be ready. */
+        private int startTimeoutSeconds = 90;
+        /** Hard lifetime of a sandbox pod ({@code activeDeadlineSeconds}), whatever happens to LLMate. */
+        private int maxLifetimeSeconds = 3600;
+        public String getApiServer() { return apiServer; }
+        public void setApiServer(String v) { this.apiServer = v; }
+        public String getTokenFile() { return tokenFile; }
+        public void setTokenFile(String v) { this.tokenFile = v; }
+        public String getCaFile() { return caFile; }
+        public void setCaFile(String v) { this.caFile = v; }
+        public String getNamespace() { return namespace; }
+        public void setNamespace(String v) { this.namespace = v; }
+        public String getImage() { return image; }
+        public void setImage(String v) { this.image = v; }
+        public String getRuntimeClassName() { return runtimeClassName; }
+        public void setRuntimeClassName(String v) { this.runtimeClassName = v; }
+        public int getExecutorPort() { return executorPort; }
+        public void setExecutorPort(int v) { this.executorPort = v; }
+        public String getCpu() { return cpu; }
+        public void setCpu(String v) { this.cpu = v; }
+        public String getDataSize() { return dataSize; }
+        public void setDataSize(String v) { this.dataSize = v; }
+        public int getStartTimeoutSeconds() { return startTimeoutSeconds; }
+        public void setStartTimeoutSeconds(int v) { this.startTimeoutSeconds = v; }
+        public int getMaxLifetimeSeconds() { return maxLifetimeSeconds; }
+        public void setMaxLifetimeSeconds(int v) { this.maxLifetimeSeconds = v; }
     }
 
     public OpenAiPassthroughConfig getOpenaiPassthrough() {

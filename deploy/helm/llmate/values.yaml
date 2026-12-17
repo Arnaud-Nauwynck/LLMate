@@ -30,3 +30,22 @@ redis:
   externalUrl: ""
   image: redis:7-alpine
   resources: {}
+# The code_interpreter tool of /v1/responses run by LLMate in sandbox pods (off by default).
+# Needs a RuntimeClass for gVisor (or Kata) on the cluster's sandbox nodes, and the image of deploy/sandbox.
+# Creates: the sandbox namespace, a ServiceAccount for LLMate with a Role limited to pods create/get/delete there,
+# a NetworkPolicy denying all egress (ingress only from LLMate on the executor port) and a ResourceQuota.
+# The CNI must enforce NetworkPolicy; set kubelet podPidsLimit on the sandbox nodes (see deploy/sandbox/README.md).
+codeInterpreter:
+  enabled: false
+  namespace: llmate-sandbox
+  createNamespace: true
+  # pin by digest, e.g. registry.example.com/llmate-sandbox@sha256:...
+  image: llmate-sandbox:latest
+  runtimeClassName: gvisor
+  # largest memory_limit a request may ask for: 1g, 4g, 16g or 64g
+  maxMemory: 4g
+  # caps on all sandbox pods together
+  quota:
+    pods: "20"
+    memory: 64Gi
+    cpu: "20"

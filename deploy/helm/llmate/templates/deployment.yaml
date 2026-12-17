@@ -16,6 +16,9 @@ spec:
       annotations:
         checksum/config: {{ .Values.config | sha256sum }}
     spec:
+      {{- if .Values.codeInterpreter.enabled }}
+      serviceAccountName: {{ .Release.Name }}-llmate
+      {{- end }}
       containers:
         - name: llmate
           image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
@@ -32,6 +35,20 @@ spec:
               value: redis
             - name: LLMATE_STORE_REDIS_URL
               value: {{ default (printf "redis://%s-redis:6379" .Release.Name) .Values.redis.externalUrl | quote }}
+            {{- end }}
+            {{- if .Values.codeInterpreter.enabled }}
+            - name: LLMATE_CODEINTERPRETER_ENABLED
+              value: "true"
+            - name: LLMATE_CODEINTERPRETER_BACKEND
+              value: kubernetes
+            - name: LLMATE_CODEINTERPRETER_MAXMEMORY
+              value: {{ .Values.codeInterpreter.maxMemory | quote }}
+            - name: LLMATE_CODEINTERPRETER_KUBERNETES_NAMESPACE
+              value: {{ .Values.codeInterpreter.namespace | quote }}
+            - name: LLMATE_CODEINTERPRETER_KUBERNETES_IMAGE
+              value: {{ .Values.codeInterpreter.image | quote }}
+            - name: LLMATE_CODEINTERPRETER_KUBERNETES_RUNTIMECLASSNAME
+              value: {{ .Values.codeInterpreter.runtimeClassName | quote }}
             {{- end }}
           {{- if or .Values.secretEnv .Values.existingSecret }}
           envFrom:

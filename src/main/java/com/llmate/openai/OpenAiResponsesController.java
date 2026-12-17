@@ -77,8 +77,14 @@ public class OpenAiResponsesController {
      */
     private Mono<ResponseEntity<Object>> responses(Map<String, Object> request, Map<String, String> headers, boolean emulateImage,
             boolean liveEvents) {
+        return responses(request, headers, emulateImage, emulateImage && codeInterpreter != null, liveEvents);
+    }
+
+    /** As above; {@code emulateCode}: the {@code code_interpreter} tool is run by LLMate in its sandbox (no wire deployment). */
+    private Mono<ResponseEntity<Object>> responses(Map<String, Object> request, Map<String, String> headers, boolean emulateImage,
+            boolean emulateCode, boolean liveEvents) {
         Map<String, Object> body = prompts.expand(request);
-        java.util.Optional<String> hosted = ResponsesForwarder.hostedTool(body, emulateImage);
+        java.util.Optional<String> hosted = ResponsesForwarder.hostedTool(body, emulateImage, emulateCode);
         if (hosted.isEmpty() && body.get("prompt") != null) {
             // a stored prompt template goes raw to an openai-passthrough deployment, as built-in tools do
             hosted = java.util.Optional.of(ResponsesForwarder.PROMPT_TEMPLATE);
@@ -108,16 +114,19 @@ public class OpenAiResponsesController {
                 onDone = out -> appendItems(convId, inputs, out);
             }
             java.util.function.Consumer<List<Map<String, Object>>> keep = onDone;
-            if (IMAGE_GENERATION.equals(tool) && forwarder == null) {
-                return responses(body, headers, true);
+            // the built-in tools LLMate can run itself: image_generation (images gateway), code_interpreter (sandbox, when enabled)
+            boolean emulable = hosted.isPresent() && !ResponsesForwarder.PROMPT_TEMPLATE.equals(tool)
+                    && ResponsesForwarder.hostedTool(body, true, codeInterpreter != null).isEmpty();
+            if (emulable && forwarder == null) {
+                return responses(body, headers, true, codeInterpreter != null, false);
             }
             Mono<ResponseEntity<Object>> forwarded = Mono.fromCallable(() -> forwarder.create(body, tool, keep))
                     .subscribeOn(reactor.core.scheduler.Schedulers.boundedElastic());
-            // no wire deployment serves the model: the image_generation tool runs on the images gateway instead
-            return IMAGE_GENERATION.equals(tool)
+            // no wire deployment serves the model: those tools run in LLMate instead
+            return emulable
                     ? forwarded.onErrorResume(OpenAiController.OpenAiBadRequest.class,
                             e -> "unsupported_parameter".equals(e.code()) && "tools".equals(e.param())
-                                    ? responses(body, headers, true) : Mono.error(e))
+                                    ? responses(body, headers, true, codeInterpreter != null, false) : Mono.error(e))
                     : forwarded;
         }
         Integer compactAt = compactThreshold(body);
@@ -179,9 +188,10 @@ public class OpenAiResponsesController {
             }
         };
         if (emulatedSearch) {
-            if (hasMcp(body) || hasFileSearch(body) || (emulateImage && hasImageGeneration(body))) {
+            if (hasMcp(body) || hasFileSearch(body) || (emulateImage && hasImageGeneration(body))
+                    || (emulateCode && hasCodeInterpreter(body))) {
                 throw new OpenAiController.OpenAiBadRequest(
-                        "an emulated 'web_search' is not supported with 'mcp', 'file_search' or 'image_generation'",
+                        "an emulated 'web_search' is not supported with 'mcp', 'file_search', 'image_generation' or 'code_interpreter'",
                         "tools", "unsupported_parameter");
             }
             Map<String, Object> wsBody = webSearchChatBody(chatBody);
@@ -216,6 +226,30 @@ public class OpenAiResponsesController {
                                 OpenAiController.withObfuscation(mcpStream(setup, body, chatBody, headers, respId, saver, decisions), body)));
             }
             return Mono.fromCallable(() -> mcpLoop(body, chatBody, headers, respId, saver, decisions))
+                    .subscribeOn(reactor.core.scheduler.Schedulers.boundedElastic());
+        }
+        if (emulateCode && hasCodeInterpreter(body)) {
+            if (hasMcp(body) || hasFileSearch(body) || hasImageGeneration(body)) {
+                throw new OpenAiController.OpenAiBadRequest(
+                        "an emulated 'code_interpreter' is not supported with 'mcp', 'file_search' or 'image_generation'",
+                        "tools", "unsupported_parameter");
+            }
+            String memory = codeInterpreterMemory(body);
+            if (Boolean.TRUE.equals(body.get("background"))) {
+                return backgroundTool(body, inputs, respId, () -> codeInterpreterRun(body, chatBody, headers, respId, memory,
+                        backgroundSaver(respId, saver)));
+            }
+            if (stream) {
+                return Mono.fromCallable(() -> codeInterpreterRun(body, chatBody, headers, respId, memory, saver))
+                        .subscribeOn(reactor.core.scheduler.Schedulers.boundedElastic())
+                        .map(entity -> {
+                            @SuppressWarnings("unchecked")
+                            Map<String, Object> resp = (Map<String, Object>) entity.getBody();
+                            return ResponseEntity.ok().contentType(MediaType.TEXT_EVENT_STREAM)
+                                    .<Object>body(OpenAiController.withObfuscation(replay(resp), body));
+                        });
+            }
+            return Mono.fromCallable(() -> codeInterpreterRun(body, chatBody, headers, respId, memory, saver))
                     .subscribeOn(reactor.core.scheduler.Schedulers.boundedElastic());
         }
         if (emulateImage && hasImageGeneration(body)) {
@@ -651,6 +685,199 @@ public class OpenAiResponsesController {
                 urlCitations(search.results())).toIterable()) {
             sink.next(e);
         }
+    }
+
+    static final String CODE_INTERPRETER = "code_interpreter";
+    static final String CODE_INTERPRETER_FN = "llmate_python";
+
+    /** The sandbox of the emulated {@code code_interpreter} ({@code llmate.code-interpreter.enabled}); null when off. */
+    private com.llmate.codeinterpreter.CodeInterpreterService codeInterpreter;
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    public void setCodeInterpreter(com.llmate.codeinterpreter.CodeInterpreterService codeInterpreter) {
+        this.codeInterpreter = codeInterpreter;
+    }
+
+    static boolean hasCodeInterpreter(Map<String, Object> body) {
+        return body.get("tools") instanceof List<?> l && l.stream().anyMatch(t -> t instanceof Map<?, ?> m && CODE_INTERPRETER.equals(m.get("type")));
+    }
+
+    /** Function tool standing in for {@code code_interpreter}: the model writes Python, LLMate runs it in the sandbox. */
+    private static final Map<String, Object> CODE_INTERPRETER_TOOL = Map.of("type", "function", "function", Map.of(
+            "name", CODE_INTERPRETER_FN,
+            "description", "Run Python code in a stateful sandbox (variables and files in /mnt/data persist between calls within"
+                    + " this response). There is no network access. Print results to see them; matplotlib figures are shown to"
+                    + " the user. Use it for calculations, data analysis and charts.",
+            "parameters", Map.of("type", "object",
+                    "properties", Map.of("code", Map.of("type", "string", "description", "The Python code to run.")),
+                    "required", List.of("code"))));
+
+    /**
+     * The container memory of the {@code code_interpreter} tool, after refusing what the sandbox does not offer: a container
+     * id (reuse), {@code file_ids}, a network allowlist (the sandbox has no egress), or more memory than {@code max-memory}.
+     */
+    private String codeInterpreterMemory(Map<String, Object> body) {
+        Map<?, ?> tool = ((List<?>) body.get("tools")).stream()
+                .filter(t -> t instanceof Map<?, ?> m && CODE_INTERPRETER.equals(m.get("type"))).map(t -> (Map<?, ?>) t)
+                .findFirst().orElseThrow();
+        Object container = tool.get("container");
+        if (container instanceof String) {
+            throw new OpenAiController.OpenAiBadRequest("an emulated 'code_interpreter' does not reuse containers yet; use"
+                    + " \"container\": {\"type\": \"auto\"}", "tools", "unsupported_parameter");
+        }
+        if (!(container instanceof Map<?, ?> c)) {
+            return null;
+        }
+        if (c.get("type") != null && !"auto".equals(c.get("type"))) {
+            throw new OpenAiController.OpenAiBadRequest("code_interpreter container type must be 'auto'", "tools", "invalid_value");
+        }
+        if (c.get("file_ids") instanceof List<?> f && !f.isEmpty()) {
+            throw new OpenAiController.OpenAiBadRequest("an emulated 'code_interpreter' does not support 'file_ids' yet",
+                    "tools", "unsupported_parameter");
+        }
+        if (c.get("network_policy") instanceof Map<?, ?> np && !"disabled".equals(np.get("type"))) {
+            throw new OpenAiController.OpenAiBadRequest("an emulated 'code_interpreter' has no network access; only"
+                    + " network_policy 'disabled' is supported", "tools", "unsupported_parameter");
+        }
+        String memory = c.get("memory_limit") instanceof String ml ? ml : null;
+        if (!codeInterpreter.allowsMemory(memory)) {
+            throw new OpenAiController.OpenAiBadRequest("code_interpreter memory_limit must be one of "
+                    + com.llmate.codeinterpreter.CodeInterpreterService.MEMORY_LIMITS + ", at most "
+                    + codeInterpreter.config().getMaxMemory() + " on this gateway", "tools", "invalid_value");
+        }
+        return memory;
+    }
+
+    /**
+     * Emulated {@code code_interpreter} for models no wire deployment serves: the model gets the {@code llmate_python}
+     * function, each call runs in one sandbox container (created at the first call, destroyed at the end), its logs and
+     * images go back to the model, and the rounds repeat until the model answers, {@code max_tool_calls} executions were
+     * made or {@code max-rounds} is reached (the answer is then asked for without the tool). Output = one
+     * {@code code_interpreter_call} item per execution ({@code outputs} only with include
+     * {@code code_interpreter_call.outputs}) + the message. Calls for the client's own tools in the same turn end the loop
+     * and are returned as {@code function_call} items.
+     */
+    @SuppressWarnings("unchecked")
+    private ResponseEntity<Object> codeInterpreterRun(Map<String, Object> body, Map<String, Object> chatBody,
+            Map<String, String> headers, String respId, String memory, Saver saver) {
+        Integer cap = maxToolCalls(body);
+        int maxRounds = Math.max(1, codeInterpreter.config().getMaxRounds());
+        boolean withOutputs = body.get("include") instanceof List<?> inc && inc.contains("code_interpreter_call.outputs");
+        List<Map<String, Object>> messages = new ArrayList<>((List<Map<String, Object>>) chatBody.get("messages"));
+        List<Map<String, Object>> output = new ArrayList<>();
+        Set<String> custom = customToolNames(body);
+        String container = null;
+        LlmChatResponse last;
+        int executed = 0;
+        try {
+            for (int round = 0; ; round++) {
+                boolean toolsLeft = round < maxRounds && (cap == null || executed < cap);
+                Map<String, Object> chat;
+                if (toolsLeft) {
+                    chat = new LinkedHashMap<>(chatBody);
+                    chat.put("messages", messages);
+                } else {
+                    chat = answerRequest(chatBody, messages);
+                }
+                last = gateway.chat(OpenAiController.toChatRequest(chat, headers));
+                LlmMessage m = last.getChoices() == null || last.getChoices().isEmpty() ? null : last.getChoices().get(0).getMessage();
+                List<LlmToolCall> all = m == null || !m.hasToolCalls() ? List.of() : m.getToolCalls();
+                List<LlmToolCall> code = all.stream().filter(c -> CODE_INTERPRETER_FN.equals(c.name())).toList();
+                if (!toolsLeft || code.isEmpty() || code.size() != all.size()) {
+                    outputOf(last, custom).stream()
+                            .filter(i -> !("function_call".equals(i.get("type")) && CODE_INTERPRETER_FN.equals(i.get("name"))))
+                            .forEach(output::add);
+                    break;
+                }
+                if (container == null) {
+                    container = codeInterpreter.create(memory);
+                }
+                for (LlmToolCall c : code) {
+                    String src = pythonOf(c);
+                    Map<String, Object> call = new LinkedHashMap<>();
+                    call.put("type", "function_call");
+                    call.put("call_id", c.id());
+                    call.put("name", c.name());
+                    call.put("arguments", c.arguments());
+                    addItem(messages, call);
+                    String feedback;
+                    if (cap != null && executed >= cap) {
+                        feedback = "Not run: the limit of tool calls for this response was reached.";
+                    } else {
+                        var r = codeInterpreter.exec(container, src);
+                        executed++;
+                        output.add(codeInterpreterItem(container, src, r, withOutputs));
+                        feedback = codeFeedback(r);
+                    }
+                    Map<String, Object> out = new LinkedHashMap<>();
+                    out.put("type", "function_call_output");
+                    out.put("call_id", c.id());
+                    out.put("output", feedback);
+                    addItem(messages, out);
+                }
+            }
+        } finally {
+            if (container != null) {
+                codeInterpreter.destroy(container);
+            }
+        }
+        Map<String, Object> resp = response(body, respId, last.getModel(), seconds(last), "completed", null, output, last.getUsage());
+        saver.save(resp, answerOf(output));
+        return OpenAiController.withRateLimit(ResponseEntity.ok(), gateway, last.getServedBy())
+                .contentType(MediaType.APPLICATION_JSON).<Object>body(resp);
+    }
+
+    /** The code of an {@code llmate_python} call: its {@code code} argument, or the raw arguments when they are not JSON. */
+    static String pythonOf(LlmToolCall c) {
+        String args = c.arguments() == null ? "" : c.arguments();
+        try {
+            Object code = MAPPER.readValue(args, Map.class).get("code");
+            return code == null ? "" : String.valueOf(code);
+        } catch (Exception e) {
+            return args;
+        }
+    }
+
+    /** What the model reads after an execution: the logs, the error, the timeout, and how many images the user saw. */
+    private String codeFeedback(com.llmate.codeinterpreter.CodeSandbox.ExecResult r) {
+        StringBuilder sb = new StringBuilder(r.logs());
+        if (r.error() != null && !r.error().isBlank()) {
+            sb.append(sb.isEmpty() || sb.charAt(sb.length() - 1) == '\n' ? "" : "\n").append("Error: ").append(r.error());
+        }
+        if (r.timedOut()) {
+            sb.append(sb.isEmpty() ? "" : "\n").append("Execution stopped after ")
+                    .append(codeInterpreter.config().getExecTimeoutSeconds()).append(" seconds.");
+        }
+        if (!r.pngImages().isEmpty()) {
+            sb.append(sb.isEmpty() ? "" : "\n").append("[").append(r.pngImages().size()).append(" image(s) displayed to the user]");
+        }
+        return sb.isEmpty() ? "(no output)" : sb.toString();
+    }
+
+    /** One {@code code_interpreter_call} item; a timed-out run is {@code incomplete}. Images as PNG data URLs. */
+    private static Map<String, Object> codeInterpreterItem(String container, String code,
+            com.llmate.codeinterpreter.CodeSandbox.ExecResult r, boolean withOutputs) {
+        Map<String, Object> item = new LinkedHashMap<>();
+        item.put("id", newId("ci_"));
+        item.put("type", "code_interpreter_call");
+        item.put("status", r.timedOut() ? "incomplete" : "completed");
+        item.put("container_id", container);
+        item.put("code", code);
+        if (withOutputs) {
+            List<Map<String, Object>> outs = new ArrayList<>();
+            String logs = r.error() != null && !r.error().isBlank()
+                    ? r.logs() + (r.logs().isEmpty() || r.logs().endsWith("\n") ? "" : "\n") + r.error() : r.logs();
+            if (!logs.isEmpty()) {
+                outs.add(Map.of("type", "logs", "logs", logs));
+            }
+            for (String png : r.pngImages()) {
+                outs.add(Map.of("type", "image", "url", "data:image/png;base64," + png));
+            }
+            item.put("outputs", outs);
+        } else {
+            item.put("outputs", null);
+        }
+        return item;
     }
 
     static final String IMAGE_GENERATION = "image_generation";
@@ -2495,6 +2722,10 @@ public class OpenAiResponsesController {
                     out.add(IMAGE_GENERATION_TOOL);
                     continue;
                 }
+                if (CODE_INTERPRETER.equals(tm.get("type"))) {
+                    out.add(CODE_INTERPRETER_TOOL);
+                    continue;
+                }
                 if ("custom".equals(tm.get("type"))) {
                     out.add(customAsFunction(tm));
                     continue;
@@ -2522,6 +2753,8 @@ public class OpenAiResponsesController {
         Object tc = b.get("tool_choice");
         if (tc instanceof Map<?, ?> m && ("function".equals(m.get("type")) || "custom".equals(m.get("type"))) && m.get("name") != null) {
             c.put("tool_choice", Map.of("type", "function", "function", Map.of("name", m.get("name"))));
+        } else if (tc instanceof Map<?, ?> m && CODE_INTERPRETER.equals(m.get("type"))) {
+            c.put("tool_choice", Map.of("type", "function", "function", Map.of("name", CODE_INTERPRETER_FN)));
         } else if (tc instanceof Map<?, ?> m && SHELL_TOOL_TYPES.contains(m.get("type"))) {
             c.put("tool_choice", Map.of("type", "function", "function", Map.of("name", m.get("type"))));
         } else if (tc != null) {

@@ -1,0 +1,73 @@
+# code_interpreter sandbox image
+
+The image of the pods LLMate creates for the `code_interpreter` tool of `/v1/responses`
+(`llmate.code-interpreter.backend=kubernetes`, helm `codeInterpreter.enabled=true`).
+`executor.py` is the pod's only process: it keeps one Python namespace for the life of the container and answers
+`POST /exec` (Bearer token set by LLMate per pod) and `GET /healthz`.
+
+```bash
+podman build -t registry.example.com/llmate-sandbox:1 deploy/sandbox   # or docker build
+podman push registry.example.com/llmate-sandbox:1
+# then pin it by digest: codeInterpreter.image=registry.example.com/llmate-sandbox@sha256:...
+```
+
+## Nodes
+
+- A RuntimeClass named `gvisor` (helm `codeInterpreter.runtimeClassName`) whose handler is gVisor's `runsc`
+  (or Kata). LLMate puts it on every sandbox pod.
+- The CNI must enforce NetworkPolicy: the chart's policy is what denies all egress (DNS, internet, metadata IP,
+  API server, other pods).
+- Set kubelet `podPidsLimit` (or `--pod-max-pids`) on the nodes that run sandbox pods: it cannot be set per pod.
+- Memory limits are enforced through cgroups: do not run runsc with `ignore-cgroups` in production.
+
+## Trying it on kind with gVisor
+
+What was run to check the backend end to end (kind v0.33, node image with containerd 2.3, gVisor release-20261214.0):
+
+```bash
+# gVisor into the kind node (release tarball from storage.googleapis.com/gvisor/releases/release/<version>/x86_64/)
+podman cp runsc kind-control-plane:/usr/local/bin/
+podman cp containerd-shim-runsc-v1 kind-control-plane:/usr/local/bin/
+podman cp gvisor-bin kind-control-plane:/usr/local/bin/gvisor-bin     # sidecars runsc needs (gvisor_sentry ...)
+podman exec kind-control-plane sh -c 'cat >> /etc/containerd/config.toml <<EOF
+[plugins."io.containerd.grpc.v1.cri".containerd.runtimes.runsc]
+  runtime_type = "io.containerd.runsc.v1"
+  [plugins."io.containerd.grpc.v1.cri".containerd.runtimes.runsc.options]
+    TypeUrl = "io.containerd.runsc.v1.options"
+    ConfigPath = "/etc/containerd/runsc.toml"
+EOF
+printf "[runsc_config]\n  ignore-cgroups = \"true\"\n" > /etc/containerd/runsc.toml   # rootless podman only
+systemctl restart containerd'
+kubectl apply -f - <<EOF
+apiVersion: node.k8s.io/v1
+kind: RuntimeClass
+metadata: {name: gvisor}
+handler: runsc
+EOF
+
+# images into the node, no registry
+podman build -t localhost/llmate-sandbox:dev deploy/sandbox
+podman save localhost/llmate-sandbox:dev | podman exec -i kind-control-plane ctr -n k8s.io images import -
+```
+
+Under rootless podman, runsc cannot set up the pod's cgroups ("configuring device cgroup: ... operation not
+permitted") and needs `ignore-cgroups`, which also means memory limits are not enforced there.
+
+LLMate itself ran from the chart (`codeInterpreter.enabled=true`) against a fake OpenAI-compatible chat model that
+asks `llmate_python` to run the user's text. Results:
+
+| Check | Result |
+|---|---|
+| pod runs under gVisor | kernel `4.19.0-gvisor`, uid 10001, request about 2.5 s including pod start |
+| Pod Security `restricted` on the namespace | pod admitted |
+| exec round trip, error traceback with user frames only | ok |
+| matplotlib figure | returned as `image` output (data URL) |
+| egress: DNS, 1.1.1.1, 8.8.8.8 tcp/udp, 169.254.169.254, kube-dns, API server | all blocked (open from a pod outside the namespace) |
+| ingress to the executor from a pod other than LLMate | blocked |
+| root fs, `/opt/llmate`, home | read-only; `/tmp` and `/mnt/data` writable |
+| service account token, capabilities, no_new_privs, seccomp | none, `CapEff 0`, `1`, filter |
+| ResourceQuota | counts the live pod (pods, limits.cpu, limits.memory) |
+| pod deleted at the end of the response | ok, also when the request is cancelled |
+| exec timeout (60 s) | call `incomplete`, "Execution stopped after 60 seconds", executor exits, pod deleted |
+| readiness while code runs | stays Ready (the executor answers `/healthz` during an execution) |
+| `memory_limit=1g` | not enforced on this rootless setup (see above) |

@@ -25,6 +25,15 @@ podman push registry.example.com/llmate-sandbox:1
 # then pin it by digest: codeInterpreter.image=registry.example.com/llmate-sandbox@sha256:...
 ```
 
+## Hosted `shell` tool
+
+The same pods serve the Responses `shell` tool with a `container_auto` or `container_reference` environment
+(`POST /shell`, same token): each command runs as its own `/bin/sh -c` in `/mnt/data` (own process group, stdin closed;
+the group is killed when the command ends or times out), so only files in `/mnt/data` survive between commands, and they
+are shared with `code_interpreter`. It adds no capability Python does not already have in the pod; the pod hardening is the
+control. Limits: `llmate.code-interpreter.exec-timeout-seconds` per command, `shell-max-commands` (20) per call and
+`shell-max-output-chars` (16000) per stream and command. `network_policy` other than disabled and `skills` are refused. Files the commands create are recorded as container files, as for Python.
+
 ## Nodes
 
 - A RuntimeClass named `gvisor` (helm `codeInterpreter.runtimeClassName`) whose handler is gVisor's `runsc`

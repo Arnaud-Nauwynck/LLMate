@@ -101,6 +101,36 @@ public class KubernetesSandbox implements CodeSandbox {
     }
 
     @Override
+    public ShellResult shell(String containerId, List<String> commands, Duration timeout, int maxOutput) {
+        Pod pod = pod(containerId);
+        if (pod == null) {
+            throw new IllegalStateException("the sandbox container " + containerId + " does not exist");
+        }
+        try {
+            String body = JSON.writeValueAsString(Map.of("commands", commands, "timeout", timeout.toSeconds(), "max_output", maxOutput));
+            HttpRequest req = HttpRequest.newBuilder(URI.create("http://" + hostOf(pod.ip()) + ":" + cfg.getExecutorPort() + "/shell"))
+                    .timeout(timeout.multipliedBy(Math.max(1, commands.size())).plusSeconds(15))
+                    .header("Content-Type", "application/json").header("Authorization", "Bearer " + pod.token())
+                    .POST(HttpRequest.BodyPublishers.ofString(body)).build();
+            HttpResponse<String> resp = executor.send(req, HttpResponse.BodyHandlers.ofString());
+            if (resp.statusCode() != 200) {
+                throw new IllegalStateException("the sandbox answered HTTP " + resp.statusCode() + " to /shell");
+            }
+            List<CommandResult> out = new ArrayList<>();
+            JsonNode answer = JSON.readTree(resp.body());
+            answer.path("results").forEach(r -> out.add(new CommandResult(r.path("stdout").asText(""),
+                    r.path("stderr").asText(""), r.path("exit_code").isNumber() ? r.path("exit_code").asInt() : null,
+                    r.path("timed_out").asBoolean(false))));
+            return new ShellResult(out, files(answer.path("files")));
+        } catch (java.io.IOException e) {
+            throw new IllegalStateException("the sandbox container " + containerId + " is not reachable: " + e.getMessage(), e);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new IllegalStateException("interrupted while running a shell command in the sandbox", e);
+        }
+    }
+
+    @Override
     public ExecResult exec(String containerId, String code, Duration timeout) {
         Pod pod = pod(containerId);
         if (pod == null) {

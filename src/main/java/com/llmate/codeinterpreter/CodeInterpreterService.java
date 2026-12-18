@@ -470,6 +470,54 @@ public class CodeInterpreterService {
         updateJson(FILES + id, change, Duration.ofSeconds(cfg.getMaxLifetimeSeconds() + 600L));
     }
 
+    /**
+     * The shell commands of one hosted {@code shell} call in a container of {@code owner}, each at most
+     * {@code exec-timeout-seconds} (or {@code timeoutSeconds} when shorter), its streams cut at {@code maxOutput}
+     * ({@code shell-max-output-chars} at most). Counts against the same per-minute execution seconds as {@code exec}. A
+     * timed-out command is killed by the executor and does not end the container.
+     */
+    public CodeSandbox.ShellResult shell(String owner, String containerId, List<String> commands, int timeoutSeconds,
+            int maxOutput) {
+        if (cfg.getSandboxSecondsPerMinute() > 0 && secondsUsed(owner) >= cfg.getSandboxSecondsPerMinute()) {
+            throw new LlmRateLimitException("code_interpreter execution time of this API key is used up ("
+                    + cfg.getSandboxSecondsPerMinute() + " s per minute); try again shortly", Duration.ofSeconds(60), null);
+        }
+        List<String> cmds = commands.size() > cfg.getShellMaxCommands() ? commands.subList(0, cfg.getShellMaxCommands()) : commands;
+        int timeout = Math.max(1, Math.min(timeoutSeconds, cfg.getExecTimeoutSeconds()));
+        int limit = Math.max(0, Math.min(maxOutput, cfg.getShellMaxOutputChars()));
+        long start = clock.getAsLong();
+        Session s = session(containerId);
+        if (s != null) {
+            touch(containerId, s);
+        }
+        CodeSandbox.ShellResult sr = sandbox.shell(containerId, cmds, Duration.ofSeconds(timeout), limit);
+        long end = clock.getAsLong();
+        store.increment(USAGE + owner + ":" + (end / 60_000), Math.max(0, end - start) / 1000.0, Duration.ofMinutes(3));
+        s = session(containerId);
+        if (s != null) {
+            touch(containerId, s);
+        }
+        String joined = String.join("\n", cmds);
+        AUDIT.info("code_interpreter container={} owner={} event=shell commands={} chars={} sha256={} duration_ms={} exit_codes={}{}",
+                containerId, owner, cmds.size(), joined.length(), sha256(joined), end - start,
+                sr.commands().stream().map(c -> c.timedOut() ? "timeout" : String.valueOf(c.exitCode())).toList(),
+                cfg.isLogCode() ? " commands_text=" + joined : "");
+        List<CodeSandbox.FileInfo> files = sr.files().size() > cfg.getMaxFiles() ? sr.files().subList(0, cfg.getMaxFiles()) : sr.files();
+        if (!files.isEmpty()) {
+            try {
+                updateFiles(containerId, fs -> files.forEach(f -> register(fs, f.path(), f.bytes(), "assistant")));
+            } catch (RuntimeException e) {
+                LoggerFactory.getLogger(CodeInterpreterService.class).warn("shell files of {} not recorded: {}", containerId, e.getMessage());
+            }
+        }
+        return new CodeSandbox.ShellResult(sr.commands(), files);
+    }
+
+    /** The number of commands a hosted shell call runs at most. */
+    public int shellMaxCommands() {
+        return cfg.getShellMaxCommands();
+    }
+
     /** Backwards-compatible execution for the anonymous owner. */
     public CodeSandbox.ExecResult exec(String containerId, String code) {
         return exec(ANONYMOUS, containerId, code);

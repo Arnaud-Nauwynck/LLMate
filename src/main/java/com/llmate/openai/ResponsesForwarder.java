@@ -85,6 +85,7 @@ final class ResponsesForwarder {
             if (t instanceof Map<?, ?> m && !BRIDGED_TOOLS.contains(String.valueOf(m.get("type"))) && !clientShell(m)
                     && !(emulateImage && "image_generation".equals(m.get("type")))
                     && !(emulateCode && "code_interpreter".equals(m.get("type")))
+                    && !(emulateCode && OpenAiResponsesController.hostedShell(m))
                     // with emulation allowed (no wire deployment serves the model) LLMate runs a server tool_search itself
                     && !(emulateImage && OpenAiResponsesController.serverToolSearch(m))) {
                 return Optional.of(String.valueOf(m.get("type")));

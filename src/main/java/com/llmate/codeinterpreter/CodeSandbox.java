@@ -19,6 +19,30 @@ public interface CodeSandbox {
     /** Runs Python code in the container, stopping it after {@code timeout}. */
     ExecResult exec(String containerId, String code, Duration timeout);
 
+    /**
+     * Runs shell commands one after the other, each as its own {@code /bin/sh -c} in {@code /mnt/data} (no state between
+     * them but the files), each stopped after {@code timeout} with its output cut at {@code maxOutput} characters per stream.
+     */
+    default ShellResult shell(String containerId, List<String> commands, Duration timeout, int maxOutput) {
+        throw new UnsupportedOperationException("the " + name() + " sandbox has no shell");
+    }
+
+    /** The commands' outcomes, and the files under {@code /mnt/data} they created or changed. */
+    record ShellResult(List<CommandResult> commands, List<FileInfo> files) {
+        public ShellResult {
+            commands = commands == null ? List.of() : List.copyOf(commands);
+            files = files == null ? List.of() : List.copyOf(files);
+        }
+    }
+
+    /** The outcome of one shell command: its output streams, its exit code (null when it timed out) and the timeout flag. */
+    record CommandResult(String stdout, String stderr, Integer exitCode, boolean timedOut) {
+        public CommandResult {
+            stdout = stdout == null ? "" : stdout;
+            stderr = stderr == null ? "" : stderr;
+        }
+    }
+
     /** Stops the container and drops its data. Unknown ids are ignored. */
     void destroy(String containerId);
 

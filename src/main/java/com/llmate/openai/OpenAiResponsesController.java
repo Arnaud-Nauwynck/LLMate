@@ -189,7 +189,7 @@ public class OpenAiResponsesController {
         };
         if (emulateImage && hasServerToolSearch(body)) {
             if (emulatedSearch || hasMcp(body) || hasFileSearch(body) || hasImageGeneration(body)
-                    || (emulateCode && hasCodeInterpreter(body))) {
+                    || (emulateCode && hasContainerTool(body))) {
                 throw new OpenAiController.OpenAiBadRequest("an emulated 'tool_search' is not supported with 'mcp', 'file_search',"
                         + " 'web_search', 'image_generation' or 'code_interpreter'", "tools", "unsupported_parameter");
             }
@@ -210,7 +210,7 @@ public class OpenAiResponsesController {
         }
         if (emulatedSearch) {
             if (hasMcp(body) || hasFileSearch(body) || (emulateImage && hasImageGeneration(body))
-                    || (emulateCode && hasCodeInterpreter(body))) {
+                    || (emulateCode && hasContainerTool(body))) {
                 throw new OpenAiController.OpenAiBadRequest(
                         "an emulated 'web_search' is not supported with 'mcp', 'file_search', 'image_generation' or 'code_interpreter'",
                         "tools", "unsupported_parameter");
@@ -249,10 +249,10 @@ public class OpenAiResponsesController {
             return Mono.fromCallable(() -> mcpLoop(body, chatBody, headers, respId, saver, decisions))
                     .subscribeOn(reactor.core.scheduler.Schedulers.boundedElastic());
         }
-        if (emulateCode && hasCodeInterpreter(body)) {
+        if (emulateCode && hasContainerTool(body)) {
             if (hasMcp(body) || hasFileSearch(body) || hasImageGeneration(body)) {
                 throw new OpenAiController.OpenAiBadRequest(
-                        "an emulated 'code_interpreter' is not supported with 'mcp', 'file_search' or 'image_generation'",
+                        "an emulated 'code_interpreter' or hosted 'shell' is not supported with 'mcp', 'file_search' or 'image_generation'",
                         "tools", "unsupported_parameter");
             }
             String owner = com.llmate.codeinterpreter.CodeInterpreterService.ownerOf(headers);
@@ -731,6 +731,41 @@ public class OpenAiResponsesController {
         this.fileFetcher = fileFetcher;
     }
 
+    /** A {@code shell} tool run in a container ({@code container_auto} or {@code container_reference}), not by the client. */
+    static boolean hostedShell(Object tool) {
+        return tool instanceof Map<?, ?> t && "shell".equals(t.get("type")) && t.get("environment") instanceof Map<?, ?> e
+                && ("container_auto".equals(e.get("type")) || "container_reference".equals(e.get("type")));
+    }
+
+    static boolean hasHostedShell(Map<String, Object> body) {
+        return body.get("tools") instanceof List<?> l && l.stream().anyMatch(OpenAiResponsesController::hostedShell);
+    }
+
+    /** The request has a tool that runs in a sandbox container: {@code code_interpreter} or a hosted {@code shell}. */
+    static boolean hasContainerTool(Map<String, Object> body) {
+        return hasCodeInterpreter(body) || hasHostedShell(body);
+    }
+
+    /** True for a server-run {@code shell_call} item (container environment): its output item answers it. */
+    private static boolean serverShellCall(Map<String, Object> item) {
+        return "shell_call".equals(item.get("type")) && item.get("environment") instanceof Map<?, ?> e
+                && "container_reference".equals(e.get("type"));
+    }
+
+    /** Function tool standing in for a hosted {@code shell}: the commands run in the sandbox container. */
+    private static final Map<String, Object> HOSTED_SHELL_TOOL = Map.of("type", "function", "function", Map.of(
+            "name", "shell",
+            "description", "Run shell commands (sh) in a sandbox container with no network access. Each command runs separately"
+                    + " in /mnt/data (the working directory and environment are not kept between commands; files in /mnt/data are,"
+                    + " and are shared with the Python tool). Returns stdout, stderr and the exit code of each command.",
+            "parameters", Map.of("type", "object",
+                    "properties", Map.of(
+                            "commands", Map.of("type", "array", "items", Map.of("type", "string"), "description", "Shell commands to run"),
+                            "timeout_ms", Map.of("type", "integer", "description", "Optional timeout per command in milliseconds"),
+                            "max_output_length", Map.of("type", "integer", "description",
+                                    "Optional maximum characters of output per stream and command")),
+                    "required", List.of("commands"))));
+
     static boolean hasCodeInterpreter(Map<String, Object> body) {
         return body.get("tools") instanceof List<?> l && l.stream().anyMatch(t -> t instanceof Map<?, ?> m && CODE_INTERPRETER.equals(m.get("type")));
     }
@@ -747,15 +782,39 @@ public class OpenAiResponsesController {
                     "required", List.of("code"))));
 
     /**
+     * What the request says about the container: a container id to reuse (String), an auto container spec (Map with type
+     * {@code auto}), or null. The {@code code_interpreter} tool's {@code container} wins; a hosted {@code shell}'s
+     * {@code environment} ({@code container_reference} / {@code container_auto}) is read the same way.
+     */
+    private static Object containerSpec(Map<String, Object> body) {
+        List<?> tools = (List<?>) body.get("tools");
+        for (Object t : tools) {
+            if (t instanceof Map<?, ?> m && CODE_INTERPRETER.equals(m.get("type"))) {
+                return m.get("container");
+            }
+        }
+        for (Object t : tools) {
+            if (hostedShell(t)) {
+                Map<?, ?> env = (Map<?, ?>) ((Map<?, ?>) t).get("environment");
+                if ("container_reference".equals(env.get("type"))) {
+                    return env.get("container_id") instanceof String id && !id.isBlank() ? id : null;
+                }
+                Map<String, Object> auto = new LinkedHashMap<>();
+                env.forEach((k, v) -> auto.put(String.valueOf(k), v));
+                auto.put("type", "auto");
+                return auto;
+            }
+        }
+        return null;
+    }
+
+    /**
      * The container of the {@code code_interpreter} tool: {reused id or null, memory limit or null}. A container id must be a
      * live container of the same owner (404 otherwise). Refuses what the sandbox does not offer: a network allowlist
      * (the sandbox has no egress), or more memory than {@code max-memory}.
      */
     private String[] codeInterpreterContainer(Map<String, Object> body, String owner) {
-        Map<?, ?> tool = ((List<?>) body.get("tools")).stream()
-                .filter(t -> t instanceof Map<?, ?> m && CODE_INTERPRETER.equals(m.get("type"))).map(t -> (Map<?, ?>) t)
-                .findFirst().orElseThrow();
-        Object container = tool.get("container");
+        Object container = containerSpec(body);
         if (container instanceof String id) {
             try {
                 codeInterpreter.reuse(owner, id);
@@ -774,6 +833,9 @@ public class OpenAiResponsesController {
             throw new OpenAiController.OpenAiBadRequest("an emulated 'code_interpreter' has no network access; only"
                     + " network_policy 'disabled' is supported", "tools", "unsupported_parameter");
         }
+        if (c.get("skills") instanceof List<?> sk && !sk.isEmpty()) {
+            throw new OpenAiController.OpenAiBadRequest("container 'skills' are not supported", "tools", "unsupported_parameter");
+        }
         String memory = c.get("memory_limit") instanceof String ml ? ml : null;
         if (!codeInterpreter.allowsMemory(memory)) {
             throw new OpenAiController.OpenAiBadRequest("code_interpreter memory_limit must be one of "
@@ -788,10 +850,7 @@ public class OpenAiResponsesController {
      * runs: an unknown file is a 404, and with no way to read files (no openai-passthrough deployment) a 400.
      */
     private List<OpenAiFileFetcher.Fetched> codeInterpreterFiles(Map<String, Object> body, String owner) {
-        Map<?, ?> tool = ((List<?>) body.get("tools")).stream()
-                .filter(t -> t instanceof Map<?, ?> m && CODE_INTERPRETER.equals(m.get("type"))).map(t -> (Map<?, ?>) t)
-                .findFirst().orElseThrow();
-        if (!(tool.get("container") instanceof Map<?, ?> c) || !(c.get("file_ids") instanceof List<?> ids) || ids.isEmpty()) {
+        if (!(containerSpec(body) instanceof Map<?, ?> c) || !(c.get("file_ids") instanceof List<?> ids) || ids.isEmpty()) {
             return List.of();
         }
         if (fileFetcher == null) {
@@ -819,8 +878,8 @@ public class OpenAiResponsesController {
         }
         List<Object> out = new ArrayList<>();
         for (Object t : tools) {
-            if (t == CODE_INTERPRETER_TOOL) {
-                Map<String, Object> fn = new LinkedHashMap<>((Map<String, Object>) CODE_INTERPRETER_TOOL.get("function"));
+            if (t == CODE_INTERPRETER_TOOL || t == HOSTED_SHELL_TOOL) {
+                Map<String, Object> fn = new LinkedHashMap<>((Map<String, Object>) ((Map<String, Object>) t).get("function"));
                 fn.put("description", fn.get("description") + note.toString() + ".");
                 out.add(Map.of("type", "function", "function", fn));
             } else {
@@ -893,6 +952,7 @@ public class OpenAiResponsesController {
             Map<String, String> headers, String respId, String owner, String reuse, String memory,
             List<OpenAiFileFetcher.Fetched> uploads, Saver saver) {
         Integer cap = maxToolCalls(body);
+        boolean shellOn = hasHostedShell(body);
         int maxRounds = Math.max(1, codeInterpreter.config().getMaxRounds());
         boolean withOutputs = body.get("include") instanceof List<?> inc && inc.contains("code_interpreter_call.outputs");
         List<Map<String, Object>> messages = new ArrayList<>((List<Map<String, Object>>) chatBody.get("messages"));
@@ -928,10 +988,11 @@ public class OpenAiResponsesController {
                 last = gateway.chat(OpenAiController.toChatRequest(chat, headers));
                 LlmMessage m = last.getChoices() == null || last.getChoices().isEmpty() ? null : last.getChoices().get(0).getMessage();
                 List<LlmToolCall> all = m == null || !m.hasToolCalls() ? List.of() : m.getToolCalls();
-                List<LlmToolCall> code = all.stream().filter(c -> CODE_INTERPRETER_FN.equals(c.name())).toList();
+                List<LlmToolCall> code = all.stream().filter(c -> CODE_INTERPRETER_FN.equals(c.name()) || (shellOn && "shell".equals(c.name()))).toList();
                 if (!toolsLeft || code.isEmpty() || code.size() != all.size()) {
                     outputOf(last, custom).stream()
-                            .filter(i -> !("function_call".equals(i.get("type")) && CODE_INTERPRETER_FN.equals(i.get("name"))))
+                            .filter(i -> !("function_call".equals(i.get("type"))
+                                    && (CODE_INTERPRETER_FN.equals(i.get("name")) || (shellOn && "shell".equals(i.get("name"))))))
                             .forEach(output::add);
                     break;
                 }
@@ -941,7 +1002,8 @@ public class OpenAiResponsesController {
                     createdHere.add(container);
                 }
                 for (LlmToolCall c : code) {
-                    String src = pythonOf(c);
+                    boolean isShell = "shell".equals(c.name());
+                    String src = isShell ? "" : pythonOf(c);
                     Map<String, Object> call = new LinkedHashMap<>();
                     call.put("type", "function_call");
                     call.put("call_id", c.id());
@@ -955,6 +1017,26 @@ public class OpenAiResponsesController {
                         if (!codeInterpreter.alive(container)) {
                             container = codeInterpreter.create(owner, memory);
                             createdHere.add(container);
+                        }
+                        if (isShell) {
+                            used.add(container);
+                            executed++;
+                            Object[] ran = shellRun(owner, container, c);
+                            ((List<Map<String, Object>>) ran[0]).forEach(output::add);
+                            var known = codeInterpreter.filesByPath(container);
+                            ((List<com.llmate.codeinterpreter.CodeSandbox.FileInfo>) ran[2]).forEach(f -> {
+                                var cf = known.get(f.path());
+                                if (cf != null) {
+                                    written.put(cf.id(), cf);
+                                }
+                            });
+                            feedback = (String) ran[1];
+                            Map<String, Object> out = new LinkedHashMap<>();
+                            out.put("type", "function_call_output");
+                            out.put("call_id", c.id());
+                            out.put("output", feedback);
+                            addItem(messages, out);
+                            continue;
                         }
                         var r = codeInterpreter.exec(owner, container, src);
                         used.add(container);
@@ -1195,6 +1277,88 @@ public class OpenAiResponsesController {
         saver.save(resp, answerOf(output));
         return OpenAiController.withRateLimit(ResponseEntity.ok(), gateway, last.getServedBy())
                 .contentType(MediaType.APPLICATION_JSON).<Object>body(resp);
+    }
+
+    /**
+     * Runs one hosted {@code shell} call in the container: [the {@code shell_call} and {@code shell_call_output} items,
+     * the text the model reads, the files the commands wrote]. The commands, timeout and output length are the model's, capped by the gateway.
+     */
+    private Object[] shellRun(String owner, String container, LlmToolCall c) {
+        List<String> commands = new ArrayList<>();
+        Integer timeoutMs = null;
+        Integer maxLen = null;
+        try {
+            Map<?, ?> args = MAPPER.readValue(c.arguments() == null || c.arguments().isBlank() ? "{}" : c.arguments(), Map.class);
+            if (args.get("commands") instanceof List<?> l) {
+                l.forEach(o -> commands.add(String.valueOf(o)));
+            } else if (args.get("commands") instanceof String one) {
+                commands.add(one);
+            }
+            timeoutMs = args.get("timeout_ms") instanceof Number n ? n.intValue() : null;
+            maxLen = args.get("max_output_length") instanceof Number n ? n.intValue() : null;
+        } catch (Exception e) {
+            // malformed arguments: no commands, reported to the model below
+        }
+        var cfg = codeInterpreter.config();
+        List<com.llmate.codeinterpreter.CodeSandbox.CommandResult> results = List.of();
+        List<com.llmate.codeinterpreter.CodeSandbox.FileInfo> files = List.of();
+        String feedback;
+        if (commands.isEmpty()) {
+            feedback = "Not run: 'commands' must be a non-empty list of strings.";
+        } else {
+            List<String> run = commands.size() > cfg.getShellMaxCommands() ? commands.subList(0, cfg.getShellMaxCommands()) : commands;
+            int timeout = timeoutMs == null ? cfg.getExecTimeoutSeconds() : (int) Math.max(1, (timeoutMs + 999L) / 1000);
+            int limit = maxLen == null ? cfg.getShellMaxOutputChars() : Math.max(0, maxLen);
+            var shellResult = codeInterpreter.shell(owner, container, run, timeout, limit);
+            results = shellResult.commands();
+            files = shellResult.files();
+            StringBuilder sb = new StringBuilder();
+            for (int i = 0; i < results.size(); i++) {
+                var r = results.get(i);
+                sb.append(i == 0 ? "" : "\n").append("$ ").append(run.get(i)).append('\n');
+                if (!r.stdout().isEmpty()) {
+                    sb.append(r.stdout()).append(r.stdout().endsWith("\n") ? "" : "\n");
+                }
+                if (!r.stderr().isEmpty()) {
+                    sb.append("[stderr]\n").append(r.stderr()).append(r.stderr().endsWith("\n") ? "" : "\n");
+                }
+                sb.append(r.timedOut() ? "[timed out after " + timeout + " seconds]" : "[exit code " + r.exitCode() + "]");
+            }
+            if (commands.size() > run.size()) {
+                sb.append("\n").append(commands.size() - run.size()).append(" more command(s) not run: at most ")
+                        .append(cfg.getShellMaxCommands()).append(" per call.");
+            }
+            feedback = sb.toString();
+        }
+        boolean timedOut = results.stream().anyMatch(com.llmate.codeinterpreter.CodeSandbox.CommandResult::timedOut);
+        Map<String, Object> action = new LinkedHashMap<>();
+        action.put("commands", commands);
+        action.put("timeout_ms", timeoutMs);
+        action.put("max_output_length", maxLen);
+        Map<String, Object> call = new LinkedHashMap<>();
+        call.put("id", newId("sh_"));
+        call.put("type", "shell_call");
+        call.put("call_id", c.id());
+        call.put("action", action);
+        call.put("status", "completed");
+        call.put("environment", Map.of("type", "container_reference", "container_id", container));
+        List<Map<String, Object>> chunks = new ArrayList<>();
+        for (var r : results) {
+            Map<String, Object> outcome = r.timedOut() ? Map.of("type", "timeout") : Map.of("type", "exit", "exit_code", r.exitCode());
+            Map<String, Object> chunk = new LinkedHashMap<>();
+            chunk.put("stdout", r.stdout());
+            chunk.put("stderr", r.stderr());
+            chunk.put("outcome", outcome);
+            chunks.add(chunk);
+        }
+        Map<String, Object> result = new LinkedHashMap<>();
+        result.put("id", newId("sho_"));
+        result.put("type", "shell_call_output");
+        result.put("call_id", c.id());
+        result.put("status", timedOut || commands.isEmpty() ? "incomplete" : "completed");
+        result.put("output", chunks);
+        result.put("max_output_length", maxLen);
+        return new Object[] {List.of(call, result), feedback, files};
     }
 
     /** The code of an {@code llmate_python} call: its {@code code} argument, or the raw arguments when they are not JSON. */
@@ -2756,7 +2920,7 @@ public class OpenAiResponsesController {
                 calls.add(new LlmToolCall((String) it.get("call_id"), chatNameOf(it), (String) it.get("arguments")));
             } else if ("custom_tool_call".equals(it.get("type"))) {
                 calls.add(new LlmToolCall((String) it.get("call_id"), (String) it.get("name"), wrapCustomInput(it.get("input"))));
-            } else if (isShellCall(it)) {
+            } else if (isShellCall(it) && !serverShellCall(it)) {
                 calls.add(shellCallOf(it));
             } else if ("tool_search_call".equals(it.get("type")) && clientToolSearchItem(it)) {
                 calls.add(new LlmToolCall((String) it.get("call_id"), TOOL_SEARCH_FN, toolSearchArguments(it)));
@@ -2786,7 +2950,7 @@ public class OpenAiResponsesController {
                 calls.add(new LlmToolCall((String) it.get("call_id"), chatNameOf(it), (String) it.get("arguments")));
             } else if ("custom_tool_call".equals(it.get("type"))) {
                 calls.add(new LlmToolCall((String) it.get("call_id"), (String) it.get("name"), wrapCustomInput(it.get("input"))));
-            } else if (isShellCall(it)) {
+            } else if (isShellCall(it) && !serverShellCall(it)) {
                 calls.add(shellCallOf(it));
             } else if ("tool_search_call".equals(it.get("type")) && clientToolSearchItem(it)) {
                 calls.add(new LlmToolCall((String) it.get("call_id"), TOOL_SEARCH_FN, toolSearchArguments(it)));
@@ -3107,6 +3271,10 @@ public class OpenAiResponsesController {
                 }
                 if ("custom".equals(tm.get("type"))) {
                     out.add(customAsFunction(tm));
+                    continue;
+                }
+                if (hostedShell(tm)) {
+                    out.add(HOSTED_SHELL_TOOL);
                     continue;
                 }
                 if (SHELL_TOOL_TYPES.contains(tm.get("type"))) {
@@ -3456,6 +3624,8 @@ public class OpenAiResponsesController {
                 }
                 if (o instanceof Map<?, ?> t && "custom".equals(t.get("type")) && t.get("name") instanceof String n && !n.isEmpty()) {
                     out.add(n);
+                } else if (hostedShell(o)) {
+                    continue; // run by LLMate in the sandbox: its calls are not the client's
                 } else if (o instanceof Map<?, ?> t && SHELL_TOOL_TYPES.contains(t.get("type"))) {
                     out.add((String) t.get("type")); // the shell function carries the tool type as its name
                     out.add(BUILTIN_MARK + t.get("type")); // told apart from a custom tool of the same name

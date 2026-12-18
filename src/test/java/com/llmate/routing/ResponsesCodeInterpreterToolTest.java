@@ -66,6 +66,26 @@ class ResponsesCodeInterpreterToolTest {
             });
             return new ExecResult(result.logs(), result.pngImages(), result.error(), result.timedOut(), written);
         }
+        /** Shell commands asked for, and what each answers (default: its text as stdout, exit code 0). */
+        final List<String> shells = new CopyOnWriteArrayList<>();
+        java.util.function.Function<String, CommandResult> shellAnswer = c -> new CommandResult("ran " + c + "\n", "", 0, false);
+        int lastMaxOutput;
+        Duration lastShellTimeout;
+
+        /** Files every shell call writes (path to bytes), reported in its result. */
+        java.util.Map<String, byte[]> shellWrites = java.util.Map.of();
+
+        @Override public ShellResult shell(String containerId, List<String> commands, Duration timeout, int maxOutput) {
+            shells.addAll(commands);
+            lastMaxOutput = maxOutput;
+            lastShellTimeout = timeout;
+            List<FileInfo> written = new ArrayList<>();
+            shellWrites.forEach((p, b) -> {
+                files.computeIfAbsent(containerId, k -> new java.util.concurrent.ConcurrentSkipListMap<>()).put(p, b);
+                written.add(new FileInfo(p, b.length));
+            });
+            return new ShellResult(commands.stream().map(shellAnswer).toList(), written);
+        }
         @Override public void destroy(String containerId) { destroyed.add(containerId); files.remove(containerId); }
         @Override public List<FileInfo> listFiles(String id) {
             return files.getOrDefault(id, java.util.Map.of()).entrySet().stream()

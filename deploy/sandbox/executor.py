@@ -5,6 +5,11 @@ Keeps one Python namespace for the life of the pod (a container of the OpenAI AP
   POST   /exec   {"code": "...", "timeout": 60}  with  Authorization: Bearer $SANDBOX_TOKEN
              ->  {"logs": "...", "images": ["<png base64>"], "error": null | "...", "timed_out": false,
                   "files": [{"path": "/mnt/data/out.csv", "bytes": 12}]}      (files the code created or changed)
+  POST   /shell  {"commands": ["ls", ...], "timeout": 60, "max_output": 16000}   (same token)
+             ->  {"results": [{"stdout": "...", "stderr": "...", "exit_code": 0 | null, "timed_out": false}],
+                  "files": [{"path": "/mnt/data/out.csv", "bytes": 12}]}      (files the commands created or changed)
+                 each command is its own `/bin/sh -c` in /mnt/data (own process group, stdin closed, killed with its
+                 children at the end or at its timeout); files in /mnt/data are the only state between commands
   GET    /files                    ->  {"files": [{"path": ..., "bytes": ..., "mtime": <s>}]}   (all of /mnt/data)
   GET    /files/content?path=P     ->  the file's bytes
   PUT    /files?path=P   <bytes>   ->  {"path": ..., "bytes": ...}   (parent folders created)
@@ -24,6 +29,8 @@ import hmac
 import io
 import json
 import os
+import signal
+import subprocess
 import sys
 import threading
 import traceback
@@ -120,6 +127,55 @@ def run(code, timeout):
     return {"logs": logs.getvalue(), "images": images, "error": result["error"], "timed_out": False, "files": files}, False
 
 
+def _drain(stream, limit, sink):
+    """Reads the stream to its end, keeping the first limit characters in sink[0] and dropping the rest."""
+    kept, size = [], 0
+    while True:
+        chunk = stream.read(65536)
+        if not chunk:
+            break
+        text = chunk.decode("utf-8", "replace")
+        if size < limit:
+            kept.append(text[: limit - size])
+        size += len(text)
+    out = "".join(kept)
+    if size > limit:
+        out += "\n[output truncated at %d characters]" % limit
+    sink[0] = out
+
+
+def run_shell(commands, timeout, max_output):
+    """Runs each command as `/bin/sh -c` one after the other, listing the files they changed; a timeout kills its process group, the next one still runs."""
+    results = []
+    before = _snapshot()
+    for command in commands:
+        proc = subprocess.Popen(["/bin/sh", "-c", command], cwd=DATA_DIR, stdin=subprocess.DEVNULL,
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
+        out, err = [""], [""]
+        readers = [threading.Thread(target=_drain, args=(proc.stdout, max_output, out), daemon=True),
+                   threading.Thread(target=_drain, args=(proc.stderr, max_output, err), daemon=True)]
+        for r in readers:
+            r.start()
+        timed_out = False
+        try:
+            proc.wait(timeout)
+        except subprocess.TimeoutExpired:
+            timed_out = True
+        # also ends background children that kept the pipes open
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        proc.wait()
+        for r in readers:
+            r.join(5)
+        results.append({"stdout": out[0], "stderr": err[0], "exit_code": None if timed_out else proc.returncode,
+                        "timed_out": timed_out})
+    after = _snapshot()
+    files = [{"path": p, "bytes": v[0]} for p, v in sorted(after.items()) if before.get(p) != v]
+    return {"results": results, "files": files}
+
+
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
@@ -211,7 +267,32 @@ class Handler(BaseHTTPRequestHandler):
         os.remove(target)
         self._send(200, {"deleted": True})
 
+    def _shell(self):
+        length = int(self.headers.get("Content-Length", "0"))
+        if length <= 0 or length > MAX_BODY_BYTES:
+            self._send(400, {"error": "bad body size"})
+            return
+        try:
+            req = json.loads(self.rfile.read(length))
+            commands = [str(c) for c in req["commands"]]
+            timeout = max(1.0, min(float(req.get("timeout", 60)), 3600.0))
+            max_output = max(0, min(int(req.get("max_output", 16000)), 1_000_000))
+        except (ValueError, KeyError, TypeError):
+            self._send(400, {"error": "expected {\"commands\": [str], \"timeout\": seconds, \"max_output\": chars}"})
+            return
+        if not EXEC_LOCK.acquire(blocking=False):
+            self._send(409, {"error": "an execution is already running"})
+            return
+        try:
+            self._send(200, run_shell(commands, timeout, max_output))
+        finally:
+            EXEC_LOCK.release()
+
     def do_POST(self):
+        if self.path == "/shell":
+            if self._authorized():
+                self._shell()
+            return
         if self.path != "/exec":
             self._send(404, {"error": "not found"})
             return

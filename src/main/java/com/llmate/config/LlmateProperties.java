@@ -432,6 +432,10 @@ public class LlmateProperties {
         private int maxRounds = 8;
         /** Characters of stdout/stderr kept per execution (the rest is cut, with a marker). */
         private int maxOutputChars = 65536;
+        /** Commands of one hosted {@code shell} call. */
+        private int shellMaxCommands = 20;
+        /** Characters kept per stream (stdout, stderr) of one shell command; the model may ask for less. */
+        private int shellMaxOutputChars = 16000;
         /** Images kept per execution. */
         private int maxImages = 4;
         /** Largest container memory a request may ask for ({@code 1g}, {@code 4g}, {@code 16g} or {@code 64g}). */
@@ -446,6 +450,10 @@ public class LlmateProperties {
         public void setMaxRounds(int v) { this.maxRounds = v; }
         public int getMaxOutputChars() { return maxOutputChars; }
         public void setMaxOutputChars(int v) { this.maxOutputChars = v; }
+        public int getShellMaxCommands() { return shellMaxCommands; }
+        public void setShellMaxCommands(int v) { this.shellMaxCommands = v; }
+        public int getShellMaxOutputChars() { return shellMaxOutputChars; }
+        public void setShellMaxOutputChars(int v) { this.shellMaxOutputChars = v; }
         public int getMaxImages() { return maxImages; }
         public void setMaxImages(int v) { this.maxImages = v; }
         public String getMaxMemory() { return maxMemory; }

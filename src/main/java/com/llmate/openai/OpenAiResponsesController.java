@@ -83,7 +83,7 @@ public class OpenAiResponsesController {
     /** As above; {@code emulateCode}: the {@code code_interpreter} tool is run by LLMate in its sandbox (no wire deployment). */
     private Mono<ResponseEntity<Object>> responses(Map<String, Object> request, Map<String, String> headers, boolean emulateImage,
             boolean emulateCode, boolean liveEvents) {
-        Map<String, Object> body = prompts.expand(request);
+        Map<String, Object> body = withLoadedTools(prompts.expand(request));
         java.util.Optional<String> hosted = ResponsesForwarder.hostedTool(body, emulateImage, emulateCode);
         if (hosted.isEmpty() && body.get("prompt") != null) {
             // a stored prompt template goes raw to an openai-passthrough deployment, as built-in tools do
@@ -187,6 +187,27 @@ public class OpenAiResponsesController {
                 store.save(respId, new ResponseStore.Entry(resp, inputs, transcript(chatBody, answer)));
             }
         };
+        if (emulateImage && hasServerToolSearch(body)) {
+            if (emulatedSearch || hasMcp(body) || hasFileSearch(body) || hasImageGeneration(body)
+                    || (emulateCode && hasCodeInterpreter(body))) {
+                throw new OpenAiController.OpenAiBadRequest("an emulated 'tool_search' is not supported with 'mcp', 'file_search',"
+                        + " 'web_search', 'image_generation' or 'code_interpreter'", "tools", "unsupported_parameter");
+            }
+            if (Boolean.TRUE.equals(body.get("background"))) {
+                return backgroundTool(body, inputs, respId, () -> toolSearchRun(body, chatBody, headers, respId,
+                        backgroundSaver(respId, saver)));
+            }
+            Mono<ResponseEntity<Object>> run = Mono.fromCallable(() -> toolSearchRun(body, chatBody, headers, respId, saver))
+                    .subscribeOn(reactor.core.scheduler.Schedulers.boundedElastic());
+            if (!stream) {
+                return run;
+            }
+            return run.map(entity -> {
+                Map<String, Object> resp = (Map<String, Object>) entity.getBody();
+                return ResponseEntity.ok().contentType(MediaType.TEXT_EVENT_STREAM)
+                        .<Object>body(OpenAiController.withObfuscation(replay(resp), body));
+            });
+        }
         if (emulatedSearch) {
             if (hasMcp(body) || hasFileSearch(body) || (emulateImage && hasImageGeneration(body))
                     || (emulateCode && hasCodeInterpreter(body))) {
@@ -985,6 +1006,197 @@ public class OpenAiResponsesController {
                 .contentType(MediaType.APPLICATION_JSON).<Object>body(resp);
     }
 
+    // ── tool_search run by LLMate over the request's deferred tools ──
+
+    private static final int TOOL_SEARCH_MAX_ROUNDS = 6;
+    private static final int TOOL_SEARCH_MAX_RESULTS = 5;
+
+    /** A {@code tool_search} that LLMate runs: {@code execution} server or absent. */
+    static boolean serverToolSearch(Object tool) {
+        return tool instanceof Map<?, ?> t && "tool_search".equals(t.get("type")) && !"client".equals(t.get("execution"));
+    }
+
+    static boolean hasServerToolSearch(Map<String, Object> body) {
+        return body.get("tools") instanceof List<?> l && l.stream().anyMatch(OpenAiResponsesController::serverToolSearch);
+    }
+
+    /** The chat function standing for a server-run {@code tool_search}: the model gives a keyword query. */
+    static Map<String, Object> serverToolSearchFunction() {
+        Map<String, Object> fn = new LinkedHashMap<>();
+        fn.put("name", TOOL_SEARCH_FN);
+        fn.put("description", "Search the tools that are available but not loaded yet, by keywords, and load the ones found."
+                + " Call it with a short query before using a tool you do not see.");
+        fn.put("parameters", Map.of("type", "object", "properties", Map.of("query", Map.of("type", "string",
+                "description", "Keywords describing the tool you need.")), "required", List.of("query")));
+        return Map.of("type", "function", "function", fn);
+    }
+
+    /**
+     * The deferred tools of the request ({@code defer_loading} functions, alone or in a namespace) that match the keywords of
+     * {@code query} best, at most {@code max}, as tool definitions a {@code tool_search_output} carries: a namespace holds
+     * only the functions found. A tool matches by the number of distinct query words its name and description contain.
+     */
+    @SuppressWarnings("unchecked")
+    static List<Map<String, Object>> searchDeferredTools(Map<String, Object> body, String query, int max) {
+        record Candidate(Map<String, Object> namespace, Map<String, Object> function, int score) { }
+        Set<String> words = new java.util.LinkedHashSet<>();
+        for (String w : (query == null ? "" : query).toLowerCase(java.util.Locale.ROOT).split("[^\\p{L}\\p{N}]+")) {
+            if (w.length() >= 2) {
+                words.add(w);
+            }
+        }
+        List<Candidate> found = new ArrayList<>();
+        if (!words.isEmpty() && body.get("tools") instanceof List<?> tools) {
+            for (Object o : tools) {
+                if (!(o instanceof Map<?, ?> t)) {
+                    continue;
+                }
+                if ("function".equals(t.get("type")) && Boolean.TRUE.equals(t.get("defer_loading"))) {
+                    int score = matchScore(words, "", "", t);
+                    if (score > 0) {
+                        found.add(new Candidate(null, (Map<String, Object>) t, score));
+                    }
+                } else if ("namespace".equals(t.get("type")) && t.get("tools") instanceof List<?> inner) {
+                    for (Object f : inner) {
+                        if (f instanceof Map<?, ?> fm && Boolean.TRUE.equals(fm.get("defer_loading"))) {
+                            int score = matchScore(words, String.valueOf(t.get("name")),
+                                    t.get("description") instanceof String d ? d : "", fm);
+                            if (score > 0) {
+                                found.add(new Candidate((Map<String, Object>) t, (Map<String, Object>) fm, score));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        found.sort(java.util.Comparator.comparingInt(Candidate::score).reversed());
+        List<Map<String, Object>> out = new ArrayList<>();
+        Map<Object, Map<String, Object>> namespaces = new LinkedHashMap<>();
+        for (Candidate c : found.subList(0, Math.min(max, found.size()))) {
+            if (c.namespace() == null) {
+                out.add(c.function());
+            } else {
+                Map<String, Object> ns = namespaces.get(c.namespace().get("name"));
+                if (ns == null) {
+                    ns = new LinkedHashMap<>(c.namespace());
+                    ns.put("tools", new ArrayList<>());
+                    namespaces.put(c.namespace().get("name"), ns);
+                    out.add(ns);
+                }
+                ((List<Object>) ns.get("tools")).add(c.function());
+            }
+        }
+        return out;
+    }
+
+    private static int matchScore(Set<String> words, String namespace, String namespaceDescription, Map<?, ?> fn) {
+        String hay = (namespace + " " + namespaceDescription + " " + fn.get("name") + " "
+                + (fn.get("description") instanceof String d ? d : "")).toLowerCase(java.util.Locale.ROOT).replace('_', ' ');
+        int score = 0;
+        for (String w : words) {
+            if (hay.contains(w)) {
+                score++;
+            }
+        }
+        return score;
+    }
+
+    private static String searchQueryOf(LlmToolCall c) {
+        try {
+            Object q = MAPPER.readValue(c.arguments() == null ? "{}" : c.arguments(), Map.class).get("query");
+            return q == null ? "" : String.valueOf(q);
+        } catch (Exception e) {
+            return c.arguments() == null ? "" : c.arguments();
+        }
+    }
+
+    /**
+     * Emulates a server-executed {@code tool_search} (no wire deployment): the model sees the request's tools except the
+     * deferred ones, plus a {@code tool_search(query)} function. Each call is answered here: LLMate matches the deferred
+     * tools, emits a {@code tool_search_call} and a {@code tool_search_output} (execution server), loads the tools found into
+     * the next round and tells the model which. The rounds repeat until the model answers or calls the client's own tools,
+     * {@code max_tool_calls} searches were made, or six rounds passed (the answer is then asked for without tools).
+     */
+    @SuppressWarnings("unchecked")
+    private ResponseEntity<Object> toolSearchRun(Map<String, Object> body, Map<String, Object> chatBody,
+            Map<String, String> headers, String respId, Saver saver) {
+        Integer cap = maxToolCalls(body);
+        List<Map<String, Object>> messages = new ArrayList<>((List<Map<String, Object>>) chatBody.get("messages"));
+        List<Map<String, Object>> output = new ArrayList<>();
+        Set<String> custom = customToolNames(body);
+        List<Object> loaded = new ArrayList<>();
+        LlmChatResponse last;
+        int searches = 0;
+        for (int round = 0; ; round++) {
+            boolean toolsLeft = round < TOOL_SEARCH_MAX_ROUNDS && (cap == null || searches < cap);
+            Map<String, Object> chat;
+            if (toolsLeft) {
+                chat = new LinkedHashMap<>(chatBody);
+                Map<String, Object> withLoaded = new LinkedHashMap<>(body);
+                List<Object> all = new ArrayList<>();
+                if (body.get(LOADED_TOOLS_KEY) instanceof List<?> earlier) {
+                    all.addAll(earlier);
+                }
+                all.addAll(loaded);
+                withLoaded.put(LOADED_TOOLS_KEY, all);
+                Object tools = toChatBody(withLoaded, List.of()).get("tools");
+                if (tools != null) {
+                    chat.put("tools", tools);
+                }
+                chat.put("messages", messages);
+            } else {
+                chat = answerRequest(chatBody, messages);
+            }
+            last = gateway.chat(OpenAiController.toChatRequest(chat, headers));
+            LlmMessage m = last.getChoices() == null || last.getChoices().isEmpty() ? null : last.getChoices().get(0).getMessage();
+            List<LlmToolCall> all = m == null || !m.hasToolCalls() ? List.of() : m.getToolCalls();
+            List<LlmToolCall> searchCalls = all.stream().filter(c -> TOOL_SEARCH_FN.equals(c.name())).toList();
+            if (!toolsLeft || searchCalls.isEmpty() || searchCalls.size() != all.size()) {
+                outputOf(last, custom).stream()
+                        .filter(i -> !("function_call".equals(i.get("type")) && TOOL_SEARCH_FN.equals(i.get("name"))))
+                        .forEach(output::add);
+                break;
+            }
+            for (LlmToolCall c : searchCalls) {
+                Map<String, Object> call = new LinkedHashMap<>();
+                call.put("type", "function_call");
+                call.put("call_id", c.id());
+                call.put("name", c.name());
+                call.put("arguments", c.arguments());
+                addItem(messages, call);
+                String feedback;
+                if (cap != null && searches >= cap) {
+                    feedback = "Not run: the limit of tool calls for this response was reached.";
+                } else {
+                    searches++;
+                    List<Map<String, Object>> found = searchDeferredTools(body, searchQueryOf(c), TOOL_SEARCH_MAX_RESULTS);
+                    Map<String, Object> searchItem = toolSearchCallItem(c, "completed");
+                    searchItem.put("execution", "server");
+                    output.add(searchItem);
+                    Map<String, Object> outItem = new LinkedHashMap<>();
+                    outItem.put("id", newId("tso_"));
+                    outItem.put("type", "tool_search_output");
+                    outItem.put("call_id", c.id());
+                    outItem.put("execution", "server");
+                    outItem.put("tools", found);
+                    outItem.put("status", "completed");
+                    output.add(outItem);
+                    loaded.addAll(found);
+                    feedback = loadedToolsText(found);
+                }
+                Map<String, Object> result = new LinkedHashMap<>();
+                result.put("type", "function_call_output");
+                result.put("call_id", c.id());
+                result.put("output", feedback);
+                addItem(messages, result);
+            }
+        }
+        Map<String, Object> resp = response(body, respId, last.getModel(), seconds(last), "completed", null, output, last.getUsage());
+        saver.save(resp, answerOf(output));
+        return OpenAiController.withRateLimit(ResponseEntity.ok(), gateway, last.getServedBy())
+                .contentType(MediaType.APPLICATION_JSON).<Object>body(resp);
+    }
+
     /** The code of an {@code llmate_python} call: its {@code code} argument, or the raw arguments when they are not JSON. */
     static String pythonOf(LlmToolCall c) {
         String args = c.arguments() == null ? "" : c.arguments();
@@ -1610,7 +1822,8 @@ public class OpenAiResponsesController {
             List<Map<String, Object>> roundOutput = new ArrayList<>((List<Map<String, Object>>) fin[0].get("output"));
             List<Map<String, Object>> roundItems = roundOutput.subList(before, roundOutput.size());
             boolean ownCalls = roundItems.stream()
-                    .anyMatch(i -> "function_call".equals(i.get("type")) || "custom_tool_call".equals(i.get("type")) || isShellCall(i));
+                    .anyMatch(i -> "function_call".equals(i.get("type")) || "custom_tool_call".equals(i.get("type")) || isShellCall(i)
+                            || "tool_search_call".equals(i.get("type")));
             // a gated call wins over the model's own calls of the round, as in the blocking loop (it must not be dropped)
             boolean gated = mcpCalls.stream().anyMatch(c -> setup.bindings().get(c.name()).approval());
             if (mcpCalls.isEmpty() || (!gated && (ownCalls || (cap != null && executed >= cap)))) {
@@ -2540,11 +2753,13 @@ public class OpenAiResponsesController {
         List<LlmToolCall> calls = new ArrayList<>();
         for (Map<String, Object> it : items) {
             if ("function_call".equals(it.get("type"))) {
-                calls.add(new LlmToolCall((String) it.get("call_id"), (String) it.get("name"), (String) it.get("arguments")));
+                calls.add(new LlmToolCall((String) it.get("call_id"), chatNameOf(it), (String) it.get("arguments")));
             } else if ("custom_tool_call".equals(it.get("type"))) {
                 calls.add(new LlmToolCall((String) it.get("call_id"), (String) it.get("name"), wrapCustomInput(it.get("input"))));
             } else if (isShellCall(it)) {
                 calls.add(shellCallOf(it));
+            } else if ("tool_search_call".equals(it.get("type")) && clientToolSearchItem(it)) {
+                calls.add(new LlmToolCall((String) it.get("call_id"), TOOL_SEARCH_FN, toolSearchArguments(it)));
             }
         }
         return calls;
@@ -2568,11 +2783,13 @@ public class OpenAiResponsesController {
                     }
                 }
             } else if ("function_call".equals(it.get("type"))) {
-                calls.add(new LlmToolCall((String) it.get("call_id"), (String) it.get("name"), (String) it.get("arguments")));
+                calls.add(new LlmToolCall((String) it.get("call_id"), chatNameOf(it), (String) it.get("arguments")));
             } else if ("custom_tool_call".equals(it.get("type"))) {
                 calls.add(new LlmToolCall((String) it.get("call_id"), (String) it.get("name"), wrapCustomInput(it.get("input"))));
             } else if (isShellCall(it)) {
                 calls.add(shellCallOf(it));
+            } else if ("tool_search_call".equals(it.get("type")) && clientToolSearchItem(it)) {
+                calls.add(new LlmToolCall((String) it.get("call_id"), TOOL_SEARCH_FN, toolSearchArguments(it)));
             }
         }
         Map<String, Object> m = assistantMessage(text.toString(), calls);
@@ -2850,13 +3067,17 @@ public class OpenAiResponsesController {
             throw new OpenAiController.OpenAiBadRequest("'input' is empty", "input", null);
         }
         c.put("messages", messages);
-        if (b.get("tools") instanceof List<?> tools && !tools.isEmpty()) {
+        List<Object> effective = effectiveTools(b);
+        if (!effective.isEmpty()) {
             List<Map<String, Object>> out = new ArrayList<>();
             boolean fsAdded = false;
-            for (Object t : tools) {
+            for (Object t : effective) {
                 Map<String, Object> tm = (Map<String, Object>) t;
                 if ("mcp".equals(tm.get("type"))) {
                     continue; // resolved by the gateway (mcpLoop)
+                }
+                if ("function".equals(tm.get("type")) && Boolean.TRUE.equals(tm.get("defer_loading"))) {
+                    continue; // discovered through tool_search: the chat model sees it once a tool_search_output loads it
                 }
                 if ("file_search".equals(tm.get("type"))) {
                     if (!fsAdded) {
@@ -2892,6 +3113,18 @@ public class OpenAiResponsesController {
                     out.add(shellAsFunction((String) tm.get("type")));
                     continue;
                 }
+                if ("namespace".equals(tm.get("type"))) {
+                    out.addAll(namespaceAsFunctions(tm));
+                    continue;
+                }
+                if (clientToolSearch(tm)) {
+                    out.add(toolSearchAsFunction(tm));
+                    continue;
+                }
+                if (serverToolSearch(tm)) {
+                    out.add(serverToolSearchFunction());
+                    continue;
+                }
                 if (!"function".equals(tm.get("type"))) {
                     throw new OpenAiController.OpenAiBadRequest("tool type '" + tm.get("type") + "' is not supported (function tools only)",
                             "tools", "unsupported_parameter");
@@ -2904,13 +3137,16 @@ public class OpenAiResponsesController {
                 }
                 out.add(Map.of("type", "function", "function", fn));
             }
+            // a tool listed twice (a namespace function loaded by tool_search, say) is one chat function
+            Set<String> names = new java.util.HashSet<>();
+            out.removeIf(t -> t.get("function") instanceof Map<?, ?> fn && fn.get("name") != null && !names.add(String.valueOf(fn.get("name"))));
             if (!out.isEmpty()) {
                 c.put("tools", out);
             }
         }
         Object tc = b.get("tool_choice");
         if (tc instanceof Map<?, ?> m && ("function".equals(m.get("type")) || "custom".equals(m.get("type"))) && m.get("name") != null) {
-            c.put("tool_choice", Map.of("type", "function", "function", Map.of("name", m.get("name"))));
+            c.put("tool_choice", Map.of("type", "function", "function", Map.of("name", chatToolName(b, String.valueOf(m.get("name"))))));
         } else if (tc instanceof Map<?, ?> m && CODE_INTERPRETER.equals(m.get("type"))) {
             c.put("tool_choice", Map.of("type", "function", "function", Map.of("name", CODE_INTERPRETER_FN)));
         } else if (tc instanceof Map<?, ?> m && SHELL_TOOL_TYPES.contains(m.get("type"))) {
@@ -2956,7 +3192,7 @@ public class OpenAiResponsesController {
             }
             case "function_call", "custom_tool_call" -> {
                 Map<String, Object> fn = new LinkedHashMap<>();
-                fn.put("name", item.get("name"));
+                fn.put("name", chatNameOf(item));
                 fn.put("arguments", "custom_tool_call".equals(type) ? wrapCustomInput(item.get("input"))
                         : item.get("arguments") == null ? "{}" : item.get("arguments"));
                 Map<String, Object> call = new LinkedHashMap<>();
@@ -3020,8 +3256,29 @@ public class OpenAiResponsesController {
                     messages.add(msg("user", summary));
                 }
             }
+            case "tool_search_call" -> {
+                // a search the client ran: the model's call to the tool_search function (a server-run one is a record, dropped)
+                if (clientToolSearchItem(item)) {
+                    Map<String, Object> call = new LinkedHashMap<>();
+                    call.put("type", "function_call");
+                    call.put("call_id", item.get("call_id"));
+                    call.put("name", TOOL_SEARCH_FN);
+                    call.put("arguments", toolSearchArguments(item));
+                    addItem(messages, call);
+                }
+            }
+            case "tool_search_output" -> {
+                // its tools reach the chat request through effectiveTools; the model reads which ones were loaded
+                if (clientToolSearchItem(item)) {
+                    Map<String, Object> result = new LinkedHashMap<>();
+                    result.put("type", "function_call_output");
+                    result.put("call_id", item.get("call_id"));
+                    result.put("output", loadedToolsText(item.get("tools")));
+                    addItem(messages, result);
+                }
+            }
             case "code_interpreter_call", "web_search_call", "file_search_call", "image_generation_call", "mcp_call",
-                    "mcp_list_tools", "mcp_approval_request", "tool_search_call", "tool_search_output", "program",
+                    "mcp_list_tools", "mcp_approval_request", "program",
                     "program_output", "additional_tools", "configuration_update", "compaction_trigger" -> {
                 // records of hosted-tool work a previous response produced: a client replaying that output as input is
                 // accepted; a chat model has no turn to give them (the answer message carries their result), so they drop
@@ -3192,17 +3449,299 @@ public class OpenAiResponsesController {
     /** Names of the request's {@code custom} tools: their calls come back as {@code custom_tool_call} items. */
     static Set<String> customToolNames(Map<String, Object> body) {
         Set<String> out = new java.util.HashSet<>();
-        if (body.get("tools") instanceof List<?> l) {
-            for (Object o : l) {
+        {
+            for (Object o : effectiveTools(body)) {
+                if (clientToolSearch(o)) {
+                    out.add(TOOL_SEARCH_MARK);
+                }
                 if (o instanceof Map<?, ?> t && "custom".equals(t.get("type")) && t.get("name") instanceof String n && !n.isEmpty()) {
                     out.add(n);
                 } else if (o instanceof Map<?, ?> t && SHELL_TOOL_TYPES.contains(t.get("type"))) {
                     out.add((String) t.get("type")); // the shell function carries the tool type as its name
                     out.add(BUILTIN_MARK + t.get("type")); // told apart from a custom tool of the same name
+                } else if (o instanceof Map<?, ?> t && "namespace".equals(t.get("type")) && t.get("tools") instanceof List<?> inner) {
+                    for (Object f : inner) {
+                        if (f instanceof Map<?, ?> fm && fm.get("name") instanceof String n) {
+                            out.add(NAMESPACE_MARK + t.get("name") + NAMESPACE_SEP + n);
+                        }
+                    }
                 }
             }
         }
         return out;
+    }
+
+    // ── namespace tools: each function of a namespace is a chat function named <namespace>__<name> ──
+
+    /** Marks a chat tool name in the names set ({@link #customToolNames}) as a function of a namespace. */
+    static final String NAMESPACE_MARK = "namespace:";
+    static final String NAMESPACE_SEP = "__";
+
+    /**
+     * The functions of a {@code namespace} tool as chat function tools named {@code <namespace>__<name>}, the namespace
+     * description prefixing each one's. Only function tools (custom tools in a namespace are refused), and the chat name
+     * must fit the 64 characters and the {@code [a-zA-Z0-9_-]} alphabet chat providers accept.
+     */
+    static List<Map<String, Object>> namespaceAsFunctions(Map<String, Object> tool) {
+        String ns = tool.get("name") instanceof String s ? s : "";
+        if (ns.isEmpty() || ns.contains(NAMESPACE_SEP) || !ns.matches("[a-zA-Z0-9_-]+")) {
+            throw new OpenAiController.OpenAiBadRequest("namespace name '" + ns + "' must be [a-zA-Z0-9_-]+ without '__'", "tools",
+                    "invalid_value");
+        }
+        String nsDescription = tool.get("description") instanceof String s ? s : "";
+        List<Map<String, Object>> out = new ArrayList<>();
+        if (!(tool.get("tools") instanceof List<?> inner)) {
+            return out;
+        }
+        for (Object o : inner) {
+            if (!(o instanceof Map<?, ?> f) || f.get("type") != null && !"function".equals(f.get("type"))) {
+                throw new OpenAiController.OpenAiBadRequest("namespace '" + ns + "' holds function tools only", "tools",
+                        "unsupported_parameter");
+            }
+            if (Boolean.TRUE.equals(f.get("defer_loading"))) {
+                continue; // discovered through tool_search
+            }
+            if (!(f.get("name") instanceof String bare) || bare.isEmpty()) {
+                throw new OpenAiController.OpenAiBadRequest("namespace '" + ns + "': every function needs a name", "tools",
+                        "missing_required_parameter");
+            }
+            String chat = ns + NAMESPACE_SEP + bare;
+            if (chat.length() > 64 || !chat.matches("[a-zA-Z0-9_-]+")) {
+                throw new OpenAiController.OpenAiBadRequest("namespaced function '" + chat + "' must be at most 64 characters of"
+                        + " [a-zA-Z0-9_-]", "tools", "invalid_value");
+            }
+            String description = f.get("description") instanceof String d ? d : "";
+            Map<String, Object> fn = new LinkedHashMap<>();
+            fn.put("name", chat);
+            fn.put("description", nsDescription.isEmpty() ? description : nsDescription + "\n\n" + description);
+            if (f.get("parameters") != null) {
+                fn.put("parameters", f.get("parameters"));
+            }
+            if (f.get("strict") != null) {
+                fn.put("strict", f.get("strict"));
+            }
+            out.add(Map.of("type", "function", "function", fn));
+        }
+        return out;
+    }
+
+    /** The chat name of a tool a request names by its bare name: a namespaced function when only one namespace holds it. */
+    static String chatToolName(Map<String, Object> body, String name) {
+        if (!(body.get("tools") instanceof List<?> tools)) {
+            return name;
+        }
+        for (Object o : tools) {
+            if (o instanceof Map<?, ?> t && "function".equals(t.get("type")) && name.equals(t.get("name"))) {
+                return name;
+            }
+        }
+        String found = null;
+        for (Object o : tools) {
+            if (o instanceof Map<?, ?> t && "namespace".equals(t.get("type")) && t.get("tools") instanceof List<?> inner) {
+                for (Object f : inner) {
+                    if (f instanceof Map<?, ?> fm && name.equals(fm.get("name")) && found == null) {
+                        found = t.get("name") + NAMESPACE_SEP + name;
+                    }
+                }
+            }
+        }
+        return found == null ? name : found;
+    }
+
+    /** The name a function_call item is replayed under: {@code <namespace>__<name>} for a namespaced function. */
+    static String chatNameOf(Map<?, ?> item) {
+        String name = String.valueOf(item.get("name"));
+        return item.get("namespace") instanceof String ns && !ns.isEmpty() ? ns + NAMESPACE_SEP + name : name;
+    }
+
+    // ── tool_search run by the client, and tools loaded after the request (defer_loading) ──
+
+    static final String TOOL_SEARCH_FN = "tool_search";
+    /** Marks, in the names set ({@link #customToolNames}), that the request has a client-executed tool_search. */
+    static final String TOOL_SEARCH_MARK = "tool_search:client";
+
+    /** A {@code tool_search} tool the client runs ({@code execution: client}); the server-run one is not bridged yet. */
+    static boolean clientToolSearch(Object tool) {
+        return tool instanceof Map<?, ?> t && "tool_search".equals(t.get("type")) && "client".equals(t.get("execution"));
+    }
+
+    /**
+     * The chat function standing for a client-executed {@code tool_search}: the model calls it with the arguments its
+     * {@code parameters} schema describes, and the answer is a {@code tool_search_call} item the client runs.
+     */
+    static Map<String, Object> toolSearchAsFunction(Map<String, Object> tool) {
+        Map<String, Object> fn = new LinkedHashMap<>();
+        fn.put("name", TOOL_SEARCH_FN);
+        String description = tool.get("description") instanceof String s ? s : "";
+        fn.put("description", description.isEmpty()
+                ? "Search for additional tools to use. The client runs the search and loads the tools it finds." : description);
+        fn.put("parameters", tool.get("parameters") instanceof Map<?, ?> p ? p : Map.of("type", "object", "properties", Map.of()));
+        return Map.of("type", "function", "function", fn);
+    }
+
+    /**
+     * The request's tools plus the tools its input loaded ({@code tool_search_output} and {@code additional_tools} items),
+     * which a chat model sees whether or not they were deferred. A loaded tool the request already lists is not added twice.
+     * Tools loaded by earlier turns (previous_response_id, conversation) are not known here.
+     */
+    @SuppressWarnings("unchecked")
+    static List<Object> effectiveTools(Map<String, Object> body) {
+        List<Object> out = new ArrayList<>();
+        Set<String> seen = new java.util.HashSet<>();
+        if (body.get("tools") instanceof List<?> l) {
+            for (Object o : l) {
+                out.add(o);
+                if (o instanceof Map<?, ?> t && !Boolean.TRUE.equals(t.get("defer_loading"))) {
+                    seen.add(toolKey(t));
+                }
+            }
+        }
+        List<Object> loaded = new ArrayList<>();
+        if (body.get(LOADED_TOOLS_KEY) instanceof List<?> earlier) {
+            loaded.addAll(earlier);
+        }
+        loadedToolsIn(body.get("input"), loaded);
+        for (Object lt : loaded) {
+            if (lt instanceof Map<?, ?> t) {
+                Map<String, Object> undeferred = withoutDeferral((Map<String, Object>) t);
+                if (seen.add(toolKey(undeferred))) {
+                    out.add(undeferred);
+                }
+            }
+        }
+        return out;
+    }
+
+    /** Private request key: the tools earlier turns of the chain or conversation loaded (see {@link #withLoadedTools}). */
+    static final String LOADED_TOOLS_KEY = "x_llmate_loaded_tools";
+
+    /** The tools of the {@code tool_search_output} and {@code additional_tools} items of {@code items}, added to {@code into}. */
+    private static void loadedToolsIn(Object items, List<Object> into) {
+        if (!(items instanceof List<?> l)) {
+            return;
+        }
+        for (Object o : l) {
+            if (o instanceof Map<?, ?> it && ("tool_search_output".equals(it.get("type")) || "additional_tools".equals(it.get("type")))
+                    && it.get("tools") instanceof List<?> tools) {
+                into.addAll(tools);
+            }
+        }
+    }
+
+    /**
+     * The request with the tools earlier turns loaded: a client continuing with {@code previous_response_id} or a
+     * {@code conversation} sends only the new input, so the {@code tool_search_output} / {@code additional_tools} items of the
+     * stored inputs of the chain (or the items of the conversation) are read back. The body itself is not changed.
+     */
+    private Map<String, Object> withLoadedTools(Map<String, Object> body) {
+        List<Object> loaded = new ArrayList<>();
+        if (body.get("previous_response_id") instanceof String prev) {
+            List<List<Map<String, Object>>> chain = new ArrayList<>();
+            Set<String> visited = new java.util.HashSet<>();
+            for (int hops = 0; prev != null && hops < 100 && visited.add(prev); hops++) {
+                var e = store.load(prev);
+                if (e.isEmpty()) {
+                    break;
+                }
+                List<Map<String, Object>> held = new ArrayList<>(e.get().inputItems());
+                if (e.get().response() != null && e.get().response().get("output") instanceof List<?> out) {
+                    out.forEach(o -> { if (o instanceof Map<?, ?> om) { held.add((Map<String, Object>) om); } });
+                }
+                chain.add(held);
+                prev = e.get().response() != null && e.get().response().get("previous_response_id") instanceof String p ? p : null;
+            }
+            for (int i = chain.size() - 1; i >= 0; i--) { // oldest first
+                loadedToolsIn(chain.get(i), loaded);
+            }
+        } else if (conversationId(body) != null) {
+            conversations.load(conversationId(body)).ifPresent(c -> loadedToolsIn(c.items(), loaded));
+        }
+        if (loaded.isEmpty()) {
+            return body;
+        }
+        Map<String, Object> m = new LinkedHashMap<>(body);
+        m.put(LOADED_TOOLS_KEY, loaded);
+        return m;
+    }
+
+    /** Identifies a tool: type and name; a namespace also by the (not deferred) functions it holds. */
+    private static String toolKey(Map<?, ?> tool) {
+        String key = tool.get("type") + ":" + tool.get("name");
+        if ("namespace".equals(tool.get("type")) && tool.get("tools") instanceof List<?> inner) {
+            key += inner.stream().filter(f -> f instanceof Map<?, ?> fm && !Boolean.TRUE.equals(fm.get("defer_loading")))
+                    .map(f -> String.valueOf(((Map<?, ?>) f).get("name"))).sorted().toList();
+        }
+        return key;
+    }
+
+    /** The tool as loaded: no {@code defer_loading}, its functions neither. */
+    @SuppressWarnings("unchecked")
+    private static Map<String, Object> withoutDeferral(Map<String, Object> tool) {
+        Map<String, Object> m = new LinkedHashMap<>(tool);
+        m.remove("defer_loading");
+        if (m.get("tools") instanceof List<?> inner) {
+            List<Object> kept = new ArrayList<>();
+            for (Object o : inner) {
+                kept.add(o instanceof Map<?, ?> f ? withoutDeferral((Map<String, Object>) f) : o);
+            }
+            m.put("tools", kept);
+        }
+        return m;
+    }
+
+    /** The {@code tool_search_call} item of a model call to the client's tool_search function. */
+    private static Map<String, Object> toolSearchCallItem(LlmToolCall t, String status) {
+        Map<String, Object> args = Map.of();
+        try {
+            if (t.arguments() != null && !t.arguments().isBlank()) {
+                args = MAPPER.readValue(t.arguments(), new com.fasterxml.jackson.core.type.TypeReference<Map<String, Object>>() { });
+            }
+        } catch (JsonProcessingException e) {
+            // malformed arguments: an empty search, as the model gave nothing usable
+        }
+        Map<String, Object> m = new LinkedHashMap<>();
+        m.put("id", newId("tsc_"));
+        m.put("type", "tool_search_call");
+        m.put("call_id", t.id());
+        m.put("execution", "client");
+        m.put("arguments", args);
+        m.put("status", status);
+        return m;
+    }
+
+    private static String toolSearchArguments(Map<String, Object> item) {
+        try {
+            return MAPPER.writeValueAsString(item.get("arguments") == null ? Map.of() : item.get("arguments"));
+        } catch (JsonProcessingException e) {
+            return "{}";
+        }
+    }
+
+    /** True for a tool_search item the client ran (or, with no {@code execution}, one that has a call id). */
+    private static boolean clientToolSearchItem(Map<String, Object> item) {
+        return "client".equals(item.get("execution")) || item.get("execution") == null && item.get("call_id") != null;
+    }
+
+    /** What a chat model reads for the tools a client's tool_search loaded. */
+    private static String loadedToolsText(Object tools) {
+        List<String> names = new ArrayList<>();
+        if (tools instanceof List<?> l) {
+            for (Object o : l) {
+                if (o instanceof Map<?, ?> t) {
+                    Object name = t.get("name");
+                    if ("namespace".equals(t.get("type")) && t.get("tools") instanceof List<?> inner) {
+                        for (Object f : inner) {
+                            if (f instanceof Map<?, ?> fm && fm.get("name") != null) {
+                                names.add(name + NAMESPACE_SEP + fm.get("name"));
+                            }
+                        }
+                    } else if (name != null) {
+                        names.add(String.valueOf(name));
+                    }
+                }
+            }
+        }
+        return names.isEmpty() ? "No tools found." : "Loaded tools: " + String.join(", ", names) + ".";
     }
 
     /**
@@ -3253,7 +3792,17 @@ public class OpenAiResponsesController {
     }
 
     /** LiteLLM {@code build_tool_call_item_kwargs}: a {@code custom_tool_call} for a custom tool, else a {@code function_call}. */
-    private static Map<String, Object> toolCallItem(LlmToolCall t, String status, Set<String> custom) {
+    static Map<String, Object> toolCallItem(LlmToolCall t, String status, Set<String> custom) {
+        if (TOOL_SEARCH_FN.equals(t.name()) && custom.contains(TOOL_SEARCH_MARK)) {
+            return toolSearchCallItem(t, status);
+        }
+        if (custom.contains(NAMESPACE_MARK + t.name())) {
+            Map<String, Object> m = functionCallItem(newId("fc_"), t, status);
+            int sep = t.name().indexOf(NAMESPACE_SEP);
+            m.put("name", t.name().substring(sep + NAMESPACE_SEP.length()));
+            m.put("namespace", t.name().substring(0, sep));
+            return m;
+        }
         if (!custom.contains(t.name())) {
             return functionCallItem(newId("fc_"), t, status);
         }

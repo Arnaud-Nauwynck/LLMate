@@ -40,7 +40,8 @@ final class ResponsesForwarder {
     static final String PROMPT_TEMPLATE = "prompt";
 
     static final Set<String> BRIDGED_TOOLS = Set.of("function", "custom", "mcp", "file_search", "web_search", "web_search_preview",
-            "web_search_2025_08_26");
+            "web_search_2025_08_26",
+            "namespace");
 
     /** The web search tool types: {@code web_search}, its preview and its dated alias. */
     static boolean isWebSearch(Object type) {
@@ -60,6 +61,7 @@ final class ResponsesForwarder {
     /** Shell tools the client executes (local_shell, shell with a local environment): the bridge turns them into function calls. */
     private static boolean clientShell(Map<?, ?> tool) {
         return "local_shell".equals(tool.get("type")) || "apply_patch".equals(tool.get("type"))
+                || OpenAiResponsesController.clientToolSearch(tool)
                 || "computer".equals(tool.get("type")) || "computer_use_preview".equals(tool.get("type"))
                 || "shell".equals(tool.get("type")) && tool.get("environment") instanceof Map<?, ?> e && "local".equals(e.get("type"));
     }
@@ -82,7 +84,9 @@ final class ResponsesForwarder {
         for (Object t : tools) {
             if (t instanceof Map<?, ?> m && !BRIDGED_TOOLS.contains(String.valueOf(m.get("type"))) && !clientShell(m)
                     && !(emulateImage && "image_generation".equals(m.get("type")))
-                    && !(emulateCode && "code_interpreter".equals(m.get("type")))) {
+                    && !(emulateCode && "code_interpreter".equals(m.get("type")))
+                    // with emulation allowed (no wire deployment serves the model) LLMate runs a server tool_search itself
+                    && !(emulateImage && OpenAiResponsesController.serverToolSearch(m))) {
                 return Optional.of(String.valueOf(m.get("type")));
             }
         }
@@ -100,6 +104,7 @@ final class ResponsesForwarder {
         }
         Map<String, Object> body = new LinkedHashMap<>(request);
         body.remove("conversation");
+        body.remove(OpenAiResponsesController.LOADED_TOOLS_KEY); // LLMate's own, means nothing upstream
         boolean stream = Boolean.TRUE.equals(body.get("stream"));
         String pinned = body.get("previous_response_id") instanceof String prev
                 ? affinity.lookup("/responses/" + prev).orElse(null) : null;

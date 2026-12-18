@@ -7,7 +7,7 @@ import java.util.List;
 import java.util.Map;
 import org.junit.jupiter.api.Test;
 
-/** The dated web_search alias is bridged; tool_search, namespace and programmatic_tool_calling answer a precise 400 (LLMate_work-3lh.7). */
+/** The dated web_search alias is bridged; programmatic_tool_calling answers a precise 400 (LLMate_work-3lh.7); namespace and tool_search are bridged (LLMate_work-3lh.15/16/17). */
 class ResponsesToolAliasTest {
 
     private static Map<String, Object> body(String toolType) {
@@ -23,7 +23,7 @@ class ResponsesToolAliasTest {
 
     @Test
     void unemulatedToolTypesAnswerAPrecise400() {
-        for (String type : List.of("tool_search", "namespace", "programmatic_tool_calling")) {
+        for (String type : List.of("programmatic_tool_calling")) {
             assertThatThrownBy(() -> OpenAiResponsesController.toChatBody(body(type), List.of()))
                     .isInstanceOf(OpenAiController.OpenAiBadRequest.class)
                     .hasMessageContaining("'" + type + "' is not supported");

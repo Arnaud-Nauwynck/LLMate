@@ -172,6 +172,35 @@ class ResponsesSpecContractTest {
         events.forEach(ResponsesSpecContractTest::assertEvent);
     }
 
+    @Test
+    void replayedToolSearchCallEventsConform() {
+        Map<String, Object> item = new HashMap<>();
+        item.put("id", "tsc_1");
+        item.put("type", "tool_search_call");
+        item.put("call_id", "call_1");
+        item.put("execution", "client");
+        item.put("arguments", Map.of("query", "weather"));
+        item.put("status", "completed");
+        List<JsonNode> events = replayed(item);
+        assertThat(types(events)).containsSubsequence("response.output_item.added", "response.output_item.done");
+        events.forEach(ResponsesSpecContractTest::assertEvent);
+    }
+
+    @Test
+    void replayedServerToolSearchOutputEventsConform() {
+        Map<String, Object> item = new HashMap<>();
+        item.put("id", "tso_1");
+        item.put("type", "tool_search_output");
+        item.put("call_id", "call_1");
+        item.put("execution", "server");
+        item.put("tools", List.of(Map.of("type", "function", "name", "get_weather", "description", "w",
+                "parameters", Map.of("type", "object", "properties", Map.of()), "strict", false, "defer_loading", true)));
+        item.put("status", "completed");
+        List<JsonNode> events = replayed(item);
+        assertThat(types(events)).containsSubsequence("response.output_item.added", "response.output_item.done");
+        events.forEach(ResponsesSpecContractTest::assertEvent);
+    }
+
     private static List<JsonNode> replayed(Map<String, Object> item) {
         Map<String, Object> resp = new HashMap<>();
         resp.put("id", "resp_1");

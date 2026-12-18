@@ -299,6 +299,9 @@ public class CodeInterpreterService {
         audit(containerId, owner, code, end - start, r);
         if (r.timedOut()) {
             destroy(containerId, "timed_out");
+        } else if (r.ended()) {
+            // the pod is gone (OOM kill ...): free it and its records now, not at the idle expiry
+            destroy(containerId, "ended");
         }
         String logs = r.logs();
         if (logs.length() > cfg.getMaxOutputChars()) {
@@ -306,7 +309,7 @@ public class CodeInterpreterService {
         }
         List<String> images = r.pngImages().size() > cfg.getMaxImages() ? r.pngImages().subList(0, cfg.getMaxImages()) : r.pngImages();
         List<CodeSandbox.FileInfo> files = r.files().size() > cfg.getMaxFiles() ? r.files().subList(0, cfg.getMaxFiles()) : r.files();
-        if (!files.isEmpty() && !r.timedOut()) {
+        if (!files.isEmpty() && !r.timedOut() && !r.ended()) {
             try {
                 updateFiles(containerId, fs -> files.forEach(f -> register(fs, f.path(), f.bytes(), "assistant")));
             } catch (RuntimeException e) {
@@ -314,7 +317,7 @@ public class CodeInterpreterService {
                         containerId, e.getMessage());
             }
         }
-        return new CodeSandbox.ExecResult(logs, images, r.error(), r.timedOut(), files);
+        return new CodeSandbox.ExecResult(logs, images, r.error(), r.timedOut(), files, r.ended());
     }
 
     /**
@@ -490,7 +493,15 @@ public class CodeInterpreterService {
         if (s != null) {
             touch(containerId, s);
         }
-        CodeSandbox.ShellResult sr = sandbox.shell(containerId, cmds, Duration.ofSeconds(timeout), limit);
+        CodeSandbox.ShellResult sr;
+        try {
+            sr = sandbox.shell(containerId, cmds, Duration.ofSeconds(timeout), limit);
+        } catch (CodeSandbox.ContainerEndedException e) {
+            long ms = clock.getAsLong() - start;
+            store.increment(USAGE + owner + ":" + (clock.getAsLong() / 60_000), Math.max(0, ms) / 1000.0, Duration.ofMinutes(3));
+            destroy(containerId, "ended");
+            throw e;
+        }
         long end = clock.getAsLong();
         store.increment(USAGE + owner + ":" + (end / 60_000), Math.max(0, end - start) / 1000.0, Duration.ofMinutes(3));
         s = session(containerId);
@@ -524,7 +535,7 @@ public class CodeInterpreterService {
     }
 
     private void audit(String id, String owner, String code, long ms, CodeSandbox.ExecResult r) {
-        String outcome = r.timedOut() ? "timed_out" : r.error() != null && !r.error().isBlank() ? "error" : "ok";
+        String outcome = r.timedOut() ? "timed_out" : r.ended() ? "ended" : r.error() != null && !r.error().isBlank() ? "error" : "ok";
         if (cfg.isLogCode()) {
             AUDIT.info("code_interpreter container={} owner={} event=exec code_chars={} code_sha256={} duration_ms={} outcome={} code={}",
                     id, owner, code.length(), sha256(code), ms, outcome, code);

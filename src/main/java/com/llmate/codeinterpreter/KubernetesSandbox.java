@@ -112,7 +112,7 @@ public class KubernetesSandbox implements CodeSandbox {
                     .timeout(timeout.multipliedBy(Math.max(1, commands.size())).plusSeconds(15))
                     .header("Content-Type", "application/json").header("Authorization", "Bearer " + pod.token())
                     .POST(HttpRequest.BodyPublishers.ofString(body)).build();
-            HttpResponse<String> resp = executor.send(req, HttpResponse.BodyHandlers.ofString());
+            HttpResponse<String> resp = sendWatching(pod, req);
             if (resp.statusCode() != 200) {
                 throw new IllegalStateException("the sandbox answered HTTP " + resp.statusCode() + " to /shell");
             }
@@ -122,7 +122,13 @@ public class KubernetesSandbox implements CodeSandbox {
                     r.path("stderr").asText(""), r.path("exit_code").isNumber() ? r.path("exit_code").asInt() : null,
                     r.path("timed_out").asBoolean(false))));
             return new ShellResult(out, files(answer.path("files")));
+        } catch (SandboxEnded e) {
+            throw new ContainerEndedException(e.getMessage(), e);
         } catch (java.io.IOException e) {
+            String ended = endedBecause(pod.name(), END_STATUS_WAIT);
+            if (ended != null) {
+                throw new ContainerEndedException(ended, e);
+            }
             throw new IllegalStateException("the sandbox container " + containerId + " is not reachable: " + e.getMessage(), e);
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
@@ -139,10 +145,10 @@ public class KubernetesSandbox implements CodeSandbox {
         try {
             String body = JSON.writeValueAsString(Map.of("code", code, "timeout", timeout.toSeconds()));
             HttpRequest req = HttpRequest.newBuilder(URI.create("http://" + hostOf(pod.ip()) + ":" + cfg.getExecutorPort() + "/exec"))
-                    .timeout(timeout.plusSeconds(15)).header("Content-Type", "application/json")
+                    .timeout(timeout.plus(execGrace)).header("Content-Type", "application/json")
                     .header("Authorization", "Bearer " + pod.token())
                     .POST(HttpRequest.BodyPublishers.ofString(body)).build();
-            HttpResponse<String> resp = executor.send(req, HttpResponse.BodyHandlers.ofString());
+            HttpResponse<String> resp = sendWatching(pod, req);
             if (resp.statusCode() != 200) {
                 return new ExecResult("", List.of(), "the sandbox answered HTTP " + resp.statusCode(), false);
             }
@@ -151,11 +157,17 @@ public class KubernetesSandbox implements CodeSandbox {
             r.path("images").forEach(i -> images.add(i.asText()));
             return new ExecResult(r.path("logs").asText(""), images, r.path("error").isTextual() ? r.path("error").asText() : null,
                     r.path("timed_out").asBoolean(false), files(r.path("files")));
+        } catch (SandboxEnded e) {
+            return ExecResult.ended(e.getMessage());
         } catch (java.net.http.HttpTimeoutException e) {
-            return new ExecResult("", List.of(), null, true);
+            // a gVisor sandbox killed mid-exec (OOM) does not reset the connection: it hangs until this timeout, unless
+            // the watch in sendWatching saw the pod end first
+            String ended = endedBecause(pod.name(), Duration.ZERO);
+            return ended != null ? ExecResult.ended(ended) : new ExecResult("", List.of(), null, true);
         } catch (java.io.IOException e) {
-            return new ExecResult("", List.of(), "the sandbox container is no longer running (a previous execution may have"
-                    + " timed out): " + e.getMessage(), false);
+            String ended = endedBecause(pod.name(), END_STATUS_WAIT);
+            return ended != null ? ExecResult.ended(ended) : new ExecResult("", List.of(), "the sandbox container is no longer"
+                    + " running (a previous execution may have timed out): " + e.getMessage(), false);
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             throw new IllegalStateException("interrupted while running code in the sandbox", e);
@@ -262,6 +274,98 @@ public class KubernetesSandbox implements CodeSandbox {
         pods.put(containerId, pod);
         return pod;
     }
+
+    /**
+     * Why the pod of a lost connection ended, read from its container status, or null when it cannot be told (pod gone,
+     * still running). The kubelet reports the termination a moment after the runtime kills the container (an OOM kill
+     * ends the whole gVisor sandbox at once), so the status is polled for up to {@code wait}.
+     */
+    String endedBecause(String podName, Duration wait) {
+        long deadline = System.nanoTime() + wait.toNanos();
+        while (true) {
+            JsonNode p;
+            try {
+                p = send("GET", podsPath() + "/" + podName, null, 200);
+            } catch (RuntimeException e) {
+                return null;
+            }
+            JsonNode status = p.path("status").path("containerStatuses").path(0);
+            JsonNode t = status.path("state").path("terminated");
+            if (t.isMissingNode()) {
+                t = status.path("lastState").path("terminated");
+            }
+            if (!t.isMissingNode()) {
+                String reason = t.path("reason").asText("");
+                if ("OOMKilled".equals(reason)) {
+                    String limit = p.path("spec").path("containers").path(0).path("resources").path("limits").path("memory").asText("");
+                    return "the sandbox container ran out of memory" + (limit.isEmpty() ? "" : " (limit " + limit + ")")
+                            + " and was stopped: its Python state and files are lost; create a new container, with a larger"
+                            + " memory_limit if needed";
+                }
+                return "the sandbox container ended" + (reason.isEmpty() ? "" : " (" + reason + ")") + " with exit code "
+                        + t.path("exitCode").asInt();
+            }
+            if (System.nanoTime() > deadline) {
+                return null;
+            }
+            try {
+                Thread.sleep(250);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                return null;
+            }
+        }
+    }
+
+    static final Duration END_STATUS_WAIT = Duration.ofSeconds(3);
+
+    /** How often the pod status is read while an execution runs (tests shorten it). */
+    Duration watchInterval = Duration.ofSeconds(2);
+
+    /** The pod ended while a call to its executor was waiting: the message says why. */
+    static final class SandboxEnded extends java.io.IOException {
+        SandboxEnded(String message) {
+            super(message);
+        }
+    }
+
+    /**
+     * Sends a call to the executor of {@code pod} and waits for its answer, reading the pod status every
+     * {@link #watchInterval}: an OOM-killed gVisor sandbox does not reset the connection, so without the watch the call
+     * would wait for its whole timeout. The call is cancelled and {@link SandboxEnded} thrown as soon as the container
+     * is terminated; a status that cannot be read lets the call go on.
+     */
+    private HttpResponse<String> sendWatching(Pod pod, HttpRequest req) throws java.io.IOException, InterruptedException {
+        java.util.concurrent.CompletableFuture<HttpResponse<String>> call = executor.sendAsync(req, HttpResponse.BodyHandlers.ofString());
+        try {
+            while (true) {
+                try {
+                    return call.get(watchInterval.toMillis(), java.util.concurrent.TimeUnit.MILLISECONDS);
+                } catch (java.util.concurrent.TimeoutException stillRunning) {
+                    String ended = endedBecause(pod.name(), Duration.ZERO);
+                    if (ended != null) {
+                        call.cancel(true);
+                        throw new SandboxEnded(ended);
+                    }
+                } catch (java.util.concurrent.ExecutionException e) {
+                    Throwable c = e.getCause();
+                    if (c instanceof java.io.IOException io) {
+                        throw io;
+                    }
+                    if (c instanceof RuntimeException r) {
+                        throw r;
+                    }
+                    throw new java.io.IOException(c);
+                }
+            }
+        } catch (InterruptedException e) {
+            call.cancel(true);
+            throw e;
+        }
+    }
+
+    /** How long past the execution timeout the executor may take to answer (tests shorten it). */
+    Duration execGrace = Duration.ofSeconds(15);
 
     /** The sandbox pods of the namespace (label {@code app=llmate-sandbox}; the Role allows list). */
     @Override

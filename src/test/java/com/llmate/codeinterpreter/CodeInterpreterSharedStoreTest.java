@@ -26,6 +26,8 @@ class CodeInterpreterSharedStoreTest {
         final AtomicLong clock;
         long execMs;
         int next;
+        /** When set, the container is killed by the next exec or shell (as an OOM kill), with this message. */
+        volatile String killWith;
 
         SharedSandbox(AtomicLong clock) {
             this.clock = clock;
@@ -39,8 +41,17 @@ class CodeInterpreterSharedStoreTest {
         }
         @Override public ExecResult exec(String containerId, String code, Duration timeout) {
             clock.addAndGet(execMs);
+            if (killWith != null) {
+                return ExecResult.ended(killWith);
+            }
             return running.containsKey(containerId) ? new ExecResult("ok\n", List.of(), null, false)
                     : new ExecResult("", List.of(), "gone", false);
+        }
+        @Override public ShellResult shell(String containerId, List<String> commands, Duration timeout, int maxOutput) {
+            if (killWith != null) {
+                throw new ContainerEndedException(killWith, null);
+            }
+            return new ShellResult(List.of(new CommandResult("ok\n", "", 0, false)), List.of());
         }
         @Override public void destroy(String containerId) { running.remove(containerId); }
         @Override public List<Listed> list() {
@@ -72,6 +83,32 @@ class CodeInterpreterSharedStoreTest {
         b.destroy(id);
         assertThat(a.alive(id)).isFalse();
         assertThat(sandbox.running).isEmpty();
+    }
+
+    /** An OOM-killed container is freed at once (pod, records, cap), not left until the idle expiry. */
+    @Test
+    void aContainerThatEndsWhileRunningCodeIsDestroyedOnEveryInstance() {
+        props.getCodeInterpreter().setMaxContainersPerKey(1);
+        var a = instance();
+        var b = instance();
+        String id = a.create("key:1", "1g");
+        sandbox.killWith = "the sandbox container ran out of memory (limit 1Gi) and was stopped";
+        var r = b.exec("key:1", id, "b = bytearray(2**31)");
+        assertThat(r.ended()).isTrue();
+        assertThat(r.error()).contains("ran out of memory");
+        assertThat(sandbox.running).isEmpty();
+        assertThat(a.alive(id)).isFalse();
+        assertThat(a.liveContainers()).isZero();
+        assertThatThrownBy(() -> a.reuse("key:1", id)).isInstanceOf(CodeInterpreterService.ContainerNotFoundException.class);
+
+        sandbox.killWith = null;
+        String id2 = a.create("key:1", "1g");
+        assertThat(id2).isNotEqualTo(id);
+        sandbox.killWith = "the sandbox container ran out of memory (limit 1Gi) and was stopped";
+        assertThatThrownBy(() -> b.shell("key:1", id2, List.of("python3 -c 'x = bytearray(2**31)'"), 10, 100))
+                .isInstanceOf(CodeSandbox.ContainerEndedException.class).hasMessageContaining("ran out of memory");
+        assertThat(sandbox.running).isEmpty();
+        assertThat(a.liveContainers()).isZero();
     }
 
     @Test

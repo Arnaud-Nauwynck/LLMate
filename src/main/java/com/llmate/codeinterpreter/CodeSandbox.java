@@ -82,18 +82,34 @@ public interface CodeSandbox {
 
     /**
      * The outcome of one execution: the combined stdout/stderr, the images the code displayed (PNG, base64), the error
-     * (exception text) when it failed, whether it was stopped by the timeout, and the files under {@code /mnt/data} it
-     * created or changed.
+     * (exception text) when it failed, whether it was stopped by the timeout, the files under {@code /mnt/data} it
+     * created or changed, and whether the container itself ended (OOM kill ...): it is then gone, with its state.
      */
-    record ExecResult(String logs, List<String> pngImages, String error, boolean timedOut, List<FileInfo> files) {
+    record ExecResult(String logs, List<String> pngImages, String error, boolean timedOut, List<FileInfo> files, boolean ended) {
         public ExecResult {
             logs = logs == null ? "" : logs;
             pngImages = pngImages == null ? List.of() : List.copyOf(pngImages);
             files = files == null ? List.of() : List.copyOf(files);
         }
 
+        public ExecResult(String logs, List<String> pngImages, String error, boolean timedOut, List<FileInfo> files) {
+            this(logs, pngImages, error, timedOut, files, false);
+        }
+
         public ExecResult(String logs, List<String> pngImages, String error, boolean timedOut) {
-            this(logs, pngImages, error, timedOut, List.of());
+            this(logs, pngImages, error, timedOut, List.of(), false);
+        }
+
+        /** The container ended while running the code: {@code why} says how. */
+        public static ExecResult ended(String why) {
+            return new ExecResult("", List.of(), why, false, List.of(), true);
+        }
+    }
+
+    /** A shell call found its container ended (OOM kill ...): the container is gone, with its state. */
+    final class ContainerEndedException extends IllegalStateException {
+        public ContainerEndedException(String message, Throwable cause) {
+            super(message, cause);
         }
     }
 }

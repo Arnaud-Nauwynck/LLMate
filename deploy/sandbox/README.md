@@ -25,6 +25,23 @@ podman push registry.example.com/llmate-sandbox:1
 # then pin it by digest: codeInterpreter.image=registry.example.com/llmate-sandbox@sha256:...
 ```
 
+A registry on the machine is enough for a local cluster: run one on the kind network and pin both images by digest.
+
+```bash
+podman run -d --name llmate-registry --network kind -p 127.0.0.1:5001:5000 docker.io/library/registry:2
+podman build -t localhost:5001/llmate-sandbox:1 deploy/sandbox
+podman push --tls-verify=false --digestfile sandbox.digest localhost:5001/llmate-sandbox:1
+# the node pulls through the registry's address on the kind network (plain HTTP: see "Limits on a rooted node")
+helm upgrade --install llm deploy/helm/llmate \
+  --set codeInterpreter.enabled=true \
+  --set codeInterpreter.image=<registry-ip>:5000/llmate-sandbox@$(cat sandbox.digest)
+```
+
+Checked on the rooted kind node: LLMate (its own image also pinned by digest) created the sandbox pod with
+`<registry-ip>:5000/llmate-sandbox@sha256:…`, the code ran under gVisor (`4.19.0-gvisor`, uid 10001), and an allocation
+over `memory_limit=1g` came back to the model as "the sandbox container ran out of memory (limit 1Gi)", 4 s after
+the request including the pod start.
+
 ## Hosted `shell` tool
 
 The same pods serve the Responses `shell` tool with a `container_auto` or `container_reference` environment
@@ -94,3 +111,25 @@ asks `llmate_python` to run the user's text. Results:
 | exec timeout (60 s) | call `incomplete`, "Execution stopped after 60 seconds", executor exits, pod deleted |
 | readiness while code runs | stays Ready (the executor answers `/healthz` during an execution) |
 | `memory_limit=1g` | not enforced on this rootless setup (see above) |
+
+## Limits on a rooted node
+
+Checked on a rooted kind node (kind on rootful podman, gVisor release-20261214.0 without `ignore-cgroups`, kubelet
+`podPidsLimit: 256`, the image pulled by digest from a plain-HTTP registry on the kind network):
+
+| Check | Result |
+|---|---|
+| `memory_limit` | enforced: under a 256Mi limit the executor is OOM-killed at about 224 MiB allocated; the pod ends `Failed`, container `OOMKilled`, exit 137 |
+| fork bomb | contained: the sandbox ends (exit 128) after 100–150 forks, when its sentry threads reach the pod's 256 pids; node `PIDPressure` stays False |
+| how LLMate reports an OOM kill | the killed gVisor sandbox does not reset the `/exec` connection, which would hang until the exec timeout; LLMate reads the pod status every 2 s while code runs (`/exec` and `/shell`), cancels the call as soon as the container is terminated and answers "the sandbox container ran out of memory (limit …) and was stopped" (a connection that fails outright, or times out, is checked the same way) |
+| `kubectl port-forward` to a sandbox pod | does not work under gVisor (its netstack is not the pod netns); LLMate talks to the pod IP, as it should |
+
+A registry on a kind node needs the plain-HTTP host in containerd:
+
+```bash
+mkdir -p /etc/containerd/certs.d/<registry>:5000
+printf 'server = "http://<registry>:5000"\n[host."http://<registry>:5000"]\n  capabilities = ["pull","resolve"]\n' \
+  > /etc/containerd/certs.d/<registry>:5000/hosts.toml
+# and in /etc/containerd/config.toml: [plugins."io.containerd.grpc.v1.cri".registry] config_path = "/etc/containerd/certs.d"
+systemctl restart containerd
+```

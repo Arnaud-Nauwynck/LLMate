@@ -16,6 +16,8 @@ import java.nio.file.Path;
 import java.time.Duration;
 import java.util.List;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
@@ -34,7 +36,11 @@ class KubernetesSandboxTest {
     private final List<JsonNode> execBodies = new CopyOnWriteArrayList<>();
     private final AtomicInteger polls = new AtomicInteger();
     private volatile String podPhase = "Running";
+    /** Extra fields of the pod status, e.g. {@code ,"containerStatuses":[...]}. */
+    private volatile String statusExtra = "";
     private HttpServer api;
+    /** Released after each test: an executor handler that hangs (as a killed gVisor sandbox does) waits on it. */
+    private final java.util.concurrent.CountDownLatch release = new java.util.concurrent.CountDownLatch(1);
     private HttpServer executor;
 
     @TempDir
@@ -42,6 +48,7 @@ class KubernetesSandboxTest {
 
     @AfterEach
     void stop() {
+        release.countDown();
         if (api != null) {
             api.stop(0);
         }
@@ -89,7 +96,7 @@ class KubernetesSandboxTest {
                 var out = pod.deepCopy();
                 ((com.fasterxml.jackson.databind.node.ObjectNode) out).set("status", JSON.readTree("{\"phase\":\"" + podPhase
                         + "\",\"podIP\":\"127.0.0.1\",\"conditions\":[{\"type\":\"Ready\",\"status\":\""
-                        + (ready ? "True" : "False") + "\"}]}"));
+                        + (ready ? "True" : "False") + "\"}]" + statusExtra + "}"));
                 reply(ex, 200, out.toString());
             } else {
                 if ("DELETE".equals(ex.getRequestMethod())) {
@@ -208,6 +215,103 @@ class KubernetesSandboxTest {
         executor.stop(0);
         executor = null;
         assertThat(s.exec(id, "print(1)", Duration.ofSeconds(1)).error()).contains("no longer running");
+    }
+
+    /** An OOM kill ends the gVisor sandbox mid-exec: the error says so, from the pod's container status. */
+    @Test
+    void anOomKilledPodIsReportedAsOutOfMemory() throws Exception {
+        var s = sandbox("{}");
+        String id = s.create("1g");
+        executor.stop(0);
+        executor = null;
+        podPhase = "Failed";
+        statusExtra = ",\"containerStatuses\":[{\"name\":\"python\",\"state\":{\"terminated\":"
+                + "{\"reason\":\"OOMKilled\",\"exitCode\":137}}}]";
+        var oom = s.exec(id, "b = bytearray(2**31)", Duration.ofSeconds(5));
+        assertThat(oom.ended()).isTrue();
+        assertThat(oom.error()).contains("ran out of memory (limit 1Gi)").contains("larger memory_limit");
+        assertThatThrownBy(() -> s.shell(id, List.of("true"), Duration.ofSeconds(5), 100))
+                .isInstanceOf(CodeSandbox.ContainerEndedException.class).hasMessageContaining("ran out of memory");
+
+        statusExtra = ",\"containerStatuses\":[{\"name\":\"python\",\"state\":{\"terminated\":"
+                + "{\"reason\":\"Error\",\"exitCode\":128}}}]";
+        assertThat(s.exec(id, "print(1)", Duration.ofSeconds(5)).error())
+                .isEqualTo("the sandbox container ended (Error) with exit code 128");
+    }
+
+    /** The killed gVisor sandbox leaves the exec connection hanging: at the timeout the pod status tells it was an OOM. */
+    @Test
+    void anOomKillThatHangsTheConnectionIsNotReportedAsATimeout() throws Exception {
+        var s = sandbox("{}");
+        String id = s.create("1g");
+        executor.removeContext("/exec");
+        executor.createContext("/exec", ex -> {
+            try {
+                release.await(20, TimeUnit.SECONDS);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+            ex.close();
+        });
+        s.execGrace = Duration.ofMillis(300);
+        statusExtra = ",\"containerStatuses\":[{\"name\":\"python\",\"state\":{\"terminated\":"
+                + "{\"reason\":\"OOMKilled\",\"exitCode\":137}}}]";
+        var r = s.exec(id, "b = bytearray(2**31)", Duration.ZERO);
+        assertThat(r.timedOut()).isFalse();
+        assertThat(r.error()).contains("ran out of memory");
+
+        statusExtra = "";
+        assertThat(s.exec(id, "while True: pass", Duration.ZERO).timedOut()).isTrue();
+    }
+
+    /** The pod status is watched while the code runs: an OOM kill ends the call at once, not at the exec timeout. */
+    @Test
+    void anOomKillMidExecEndsTheCallWithoutWaitingForTheTimeout() throws Exception {
+        var s = sandbox("{}");
+        String id = s.create("1g");
+        executor.removeContext("/exec");
+        executor.createContext("/exec", ex -> {
+            try {
+                release.await(20, TimeUnit.SECONDS);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+            ex.close();
+        });
+        s.watchInterval = Duration.ofMillis(100);
+        var killer = Executors.newSingleThreadScheduledExecutor();
+        killer.schedule(() -> statusExtra = ",\"containerStatuses\":[{\"name\":\"python\",\"state\":{\"terminated\":"
+                + "{\"reason\":\"OOMKilled\",\"exitCode\":137}}}]", 300, TimeUnit.MILLISECONDS);
+        long t0 = System.nanoTime();
+        var r = s.exec(id, "b = bytearray(2**31)", Duration.ofSeconds(30));
+        long ms = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - t0);
+        killer.shutdownNow();
+        assertThat(r.timedOut()).isFalse();
+        assertThat(r.error()).contains("ran out of memory (limit 1Gi)");
+        assertThat(r.ended()).isTrue();
+        assertThat(ms).isLessThan(5_000);
+    }
+
+    /** Watching does not disturb a slow execution of a pod that keeps running. */
+    @Test
+    void aSlowExecutionOfARunningPodIsAnsweredThroughTheWatch() throws Exception {
+        var s = sandbox("{}");
+        String id = s.create("1g");
+        executor.removeContext("/exec");
+        executor.createContext("/exec", ex -> {
+            try {
+                Thread.sleep(700);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+            reply(ex, 200, "{\"logs\":\"done\\n\",\"images\":[],\"error\":null,\"timed_out\":false}");
+        });
+        s.watchInterval = Duration.ofMillis(100);
+        int before = apiCalls.size();
+        var r = s.exec(id, "import time; time.sleep(0.7)", Duration.ofSeconds(30));
+        assertThat(r.logs()).isEqualTo("done\n");
+        assertThat(r.error()).isNull();
+        assertThat(apiCalls.size() - before).isGreaterThanOrEqualTo(3);
     }
 
     /** A cancelled request interrupts the thread that then destroys the container: the DELETE must still be sent. */

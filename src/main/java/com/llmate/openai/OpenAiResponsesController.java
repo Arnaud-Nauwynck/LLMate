@@ -84,7 +84,7 @@ public class OpenAiResponsesController {
     private Mono<ResponseEntity<Object>> responses(Map<String, Object> request, Map<String, String> headers, boolean emulateImage,
             boolean emulateCode, boolean liveEvents) {
         Map<String, Object> body = withLoadedTools(prompts.expand(request));
-        java.util.Optional<String> hosted = ResponsesForwarder.hostedTool(body, emulateImage, emulateCode);
+        java.util.Optional<String> hosted = ResponsesForwarder.hostedTool(body, emulateImage, emulateCode, programs != null);
         if (hosted.isEmpty() && body.get("prompt") != null) {
             // a stored prompt template goes raw to an openai-passthrough deployment, as built-in tools do
             hosted = java.util.Optional.of(ResponsesForwarder.PROMPT_TEMPLATE);
@@ -116,7 +116,7 @@ public class OpenAiResponsesController {
             java.util.function.Consumer<List<Map<String, Object>>> keep = onDone;
             // the built-in tools LLMate can run itself: image_generation (images gateway), code_interpreter (sandbox, when enabled)
             boolean emulable = hosted.isPresent() && !ResponsesForwarder.PROMPT_TEMPLATE.equals(tool)
-                    && ResponsesForwarder.hostedTool(body, true, codeInterpreter != null).isEmpty();
+                    && ResponsesForwarder.hostedTool(body, true, codeInterpreter != null, programs != null).isEmpty();
             if (emulable && forwarder == null) {
                 return responses(body, headers, true, codeInterpreter != null, false);
             }
@@ -187,6 +187,27 @@ public class OpenAiResponsesController {
                 store.save(respId, new ResponseStore.Entry(resp, inputs, transcript(chatBody, answer)));
             }
         };
+        if (emulateImage && programs != null && ProgramBridge.hasTool(body)) {
+            if (hasMcp(body) || hasFileSearch(body)) {
+                throw new OpenAiController.OpenAiBadRequest("'programmatic_tool_calling' is not supported with 'mcp' or 'file_search'",
+                        "tools", "unsupported_parameter");
+            }
+            if (Boolean.TRUE.equals(body.get("background"))) {
+                return backgroundTool(body, inputs, respId, () -> programRun(body, chatBody, history, headers, respId,
+                        backgroundSaver(respId, saver), inputs));
+            }
+            Mono<ResponseEntity<Object>> run = Mono.fromCallable(() -> programRun(body, chatBody, history, headers, respId, saver, inputs))
+                    .subscribeOn(reactor.core.scheduler.Schedulers.boundedElastic());
+            if (!stream) {
+                return run;
+            }
+            return run.map(entity -> {
+                @SuppressWarnings("unchecked")
+                Map<String, Object> resp = (Map<String, Object>) entity.getBody();
+                return ResponseEntity.ok().contentType(MediaType.TEXT_EVENT_STREAM)
+                        .<Object>body(OpenAiController.withObfuscation(replay(resp), body));
+            });
+        }
         if (emulateImage && hasServerToolSearch(body)) {
             if (emulatedSearch || hasMcp(body) || hasFileSearch(body) || hasImageGeneration(body)
                     || (emulateCode && hasContainerTool(body))) {
@@ -715,6 +736,14 @@ public class OpenAiResponsesController {
     static final String CODE_INTERPRETER = "code_interpreter";
     static final String CODE_INTERPRETER_FN = "llmate_python";
 
+    /** The runner of the emulated {@code programmatic_tool_calling} ({@code llmate.programmatic-tool-calling.enabled}); null when off. */
+    private com.llmate.programs.ProgramService programs;
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    public void setPrograms(com.llmate.programs.ProgramService programs) {
+        this.programs = programs;
+    }
+
     /** The sandbox of the emulated {@code code_interpreter} ({@code llmate.code-interpreter.enabled}); null when off. */
     private com.llmate.codeinterpreter.CodeInterpreterService codeInterpreter;
 
@@ -1084,6 +1113,421 @@ public class OpenAiResponsesController {
         }
         Map<String, Object> resp = response(body, respId, last.getModel(), seconds(last), "completed", null, output, last.getUsage());
         saver.save(resp, answerOf(output));
+        return OpenAiController.withRateLimit(ResponseEntity.ok(), gateway, last.getServedBy())
+                .contentType(MediaType.APPLICATION_JSON).<Object>body(resp);
+    }
+
+    // ── programmatic_tool_calling: the model's JavaScript calls the request's tools ──
+
+    /** What a program's run left: the output items, whether it waits for the client, and the text the model reads when it ended. */
+    private record ProgramStep(List<Map<String, Object>> items, boolean suspended, String feedback) { }
+
+    /** The items of the turn so far: the conversation or the chain of previous responses, then this request's input. */
+    private List<Map<String, Object>> turnItems(Map<String, Object> body, String convId, List<Map<String, Object>> inputs) {
+        List<Map<String, Object>> items = new ArrayList<>();
+        if (convId != null) {
+            conversations.load(convId).ifPresent(c -> items.addAll(c.items()));
+        } else {
+            List<List<Map<String, Object>>> chain = new ArrayList<>();
+            Object prev = body.get("previous_response_id");
+            for (int depth = 0; prev instanceof String id && depth < 50; depth++) {
+                var e = store.load(id);
+                if (e.isEmpty()) {
+                    break;
+                }
+                List<Map<String, Object>> one = new ArrayList<>(e.get().inputItems());
+                if (e.get().response().get("output") instanceof List<?> out) {
+                    out.forEach(o -> one.add((Map<String, Object>) o));
+                }
+                chain.add(0, one);
+                prev = e.get().response().get("previous_response_id");
+            }
+            chain.forEach(items::addAll);
+        }
+        items.addAll(inputs);
+        return items;
+    }
+
+    /**
+     * Runs a program (from its start, replaying {@code answered}) and turns the outcome into output items: the calls it waits
+     * for ({@code function_call} with a {@code caller}), or its {@code program_output}. A call to a tool the program may not
+     * use is answered with an error, so the program sees it as a failed call.
+     */
+    private ProgramStep programStep(Map<String, Object> program, List<com.llmate.programs.ProgramRunner.Call> answered,
+            Set<String> allowed, boolean first, java.util.function.BiFunction<String, String, String> inline,
+            Map<String, java.util.function.Function<String, Map<String, Object>>> hosted) {
+        String callId = String.valueOf(program.get("call_id"));
+        List<com.llmate.programs.ProgramRunner.Call> known = new ArrayList<>(answered);
+        List<Map<String, Object>> recorded = new ArrayList<>();
+        com.llmate.programs.ProgramRunner.Outcome outcome;
+        while (true) {
+            outcome = programs.run(String.valueOf(program.get("code")), known, ProgramBridge.CLOCK, inline);
+            if (outcome instanceof com.llmate.programs.ProgramRunner.Suspended sus && !sus.pending().isEmpty()
+                    && hosted.containsKey(sus.pending().get(0).name())) {
+                // a hosted tool that LLMate runs: its item (with the program as caller) is what a resume replays, so it runs once
+                var hostedCall = sus.pending().get(0);
+                Map<String, Object> item = hosted.get(hostedCall.name()).apply(hostedCall.arguments());
+                @SuppressWarnings("unchecked")
+                List<Map<String, Object>> after = (List<Map<String, Object>>) item.remove("_after"); // the call's own result items
+                item.put("arguments", hostedCall.arguments());
+                item.put("caller", ProgramBridge.caller(callId));
+                recorded.add(item);
+                if (after != null) {
+                    after.forEach(a -> a.put("caller", ProgramBridge.caller(callId)));
+                    recorded.addAll(after);
+                }
+                known.add(new com.llmate.programs.ProgramRunner.Call(hostedCall.name(), hostedCall.arguments(),
+                        ProgramBridge.hostedResult(item)));
+                continue;
+            }
+            if (outcome instanceof com.llmate.programs.ProgramRunner.Suspended sus && !sus.pending().isEmpty()
+                    && !allowed.contains(sus.pending().get(0).name())) {
+                var bad = sus.pending().get(0);
+                known.add(new com.llmate.programs.ProgramRunner.Call(bad.name(), bad.arguments(),
+                        "Error: no tool named '" + bad.name() + "' is available to programs."));
+                continue;
+            }
+            break;
+        }
+        List<Map<String, Object>> items = new ArrayList<>();
+        if (first) {
+            items.add(program);
+        }
+        items.addAll(recorded);
+        if (outcome instanceof com.llmate.programs.ProgramRunner.Suspended sus) {
+            for (var p : sus.pending()) {
+                if (hosted.containsKey(p.name())) {
+                    break; // it runs once the calls before it are answered, so the replay log keeps the program's order
+                }
+                Map<String, Object> call = new LinkedHashMap<>();
+                call.put("id", newId("fc_"));
+                call.put("type", "function_call");
+                call.put("call_id", newId("call_"));
+                call.put("name", p.name());
+                call.put("arguments", p.arguments());
+                call.put("status", "completed");
+                call.put("caller", ProgramBridge.caller(callId));
+                items.add(call);
+            }
+            return new ProgramStep(items, true, null);
+        }
+        String text;
+        String status = "completed";
+        if (outcome instanceof com.llmate.programs.ProgramRunner.Finished f) {
+            text = f.logs().isEmpty() ? f.result() : f.result() + "\n\nconsole output:\n" + f.logs();
+        } else {
+            var f = (com.llmate.programs.ProgramRunner.Failed) outcome;
+            status = "incomplete";
+            text = "Program failed (" + f.kind().name().toLowerCase(java.util.Locale.ROOT) + "): " + f.message()
+                    + (f.logs().isEmpty() ? "" : "\n\nconsole output:\n" + f.logs());
+        }
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("id", newId("pgo_"));
+        out.put("type", "program_output");
+        out.put("call_id", callId);
+        out.put("result", text);
+        out.put("status", status);
+        items.add(out);
+        return new ProgramStep(items, false, text);
+    }
+
+    /**
+     * Emulates {@code programmatic_tool_calling} (no wire deployment): the model sees {@code run_program(code)}; each call
+     * becomes a {@code program} item that LLMate runs in the {@linkplain com.llmate.programs.ProgramRunner isolate}. The calls
+     * the program makes to the request's tools are returned as {@code function_call} items with a {@code caller}; the server
+     * keeps no program state, so the client's next request (the turn, or {@code previous_response_id}) is what resumes it: the
+     * program runs again from its start and the answered calls are replayed. A program that ends gives a
+     * {@code program_output} and the model goes on.
+     */
+    @SuppressWarnings("unchecked")
+    private ResponseEntity<Object> programRun(Map<String, Object> body, Map<String, Object> chatBody, List<Map<String, Object>> history,
+            Map<String, String> headers, String respId, Saver saver, List<Map<String, Object>> inputs) {
+        var cfg = programs.config();
+        String convId = conversationId(body);
+        Set<String> allowed = new java.util.HashSet<>(ProgramBridge.programTools(body).keySet());
+        // hosted web_search: a program calls it as tools.web_search({query}); it runs here, inline, on every run of the program
+        boolean searchInline = webSearch != null && hasWebSearch(body);
+        java.util.function.BiFunction<String, String, String> inline = null;
+        if (searchInline) {
+            allowed.add("web_search");
+            Map<String, Object> wsTool = webSearchTool(body);
+            List<String> domains = wsTool.get("filters") instanceof Map<?, ?> f && f.get("allowed_domains") instanceof List<?> d
+                    ? d.stream().map(String::valueOf).toList() : List.of();
+            String country = wsTool.get("user_location") instanceof Map<?, ?> u && u.get("country") != null
+                    ? String.valueOf(u.get("country")) : null;
+            String size = wsTool.get("search_context_size") instanceof String z ? z : null;
+            inline = (name, args) -> {
+                if (!"web_search".equals(name)) {
+                    return null;
+                }
+                String q = "";
+                try {
+                    Object v = MAPPER.readValue(args == null || args.equals("null") ? "{}" : args, Map.class).get("query");
+                    q = v == null ? "" : String.valueOf(v);
+                } catch (Exception e) {
+                    // no query
+                }
+                return q.isBlank() ? "Error: web_search needs a 'query' string."
+                        : webSearchOutput(webSearch.search(q, domains, country, size));
+            };
+        }
+        // hosted image_generation: tools.image_generation({prompt}) draws on the images gateway, once (the item is recorded)
+        boolean imageInline = hasImageGeneration(body);
+        Map<String, java.util.function.Function<String, Map<String, Object>>> hosted = new java.util.HashMap<>();
+        if (imageInline) {
+            Map<String, Object> imageTool = imageGenerationTool(body);
+            hosted.put(ProgramBridge.IMAGE_TOOL, args -> {
+                String prompt = "";
+                try {
+                    Object v = MAPPER.readValue(args == null || args.equals("null") ? "{}" : args, Map.class).get("prompt");
+                    prompt = v == null ? "" : String.valueOf(v);
+                } catch (Exception e) {
+                    // no prompt
+                }
+                if (prompt.isBlank()) {
+                    return failedHosted("image_generation_call", "Error: image_generation needs a 'prompt' string.");
+                }
+                try {
+                    return drawImage(imageTool, prompt);
+                } catch (RuntimeException e) {
+                    return failedHosted("image_generation_call", "Error: the image could not be generated: " + e.getMessage());
+                }
+            });
+        }
+        // hosted code_interpreter: tools.code_interpreter({code}) runs Python in a sandbox container, kept across the calls
+        boolean codeInline = codeInterpreter != null && hasCodeInterpreter(body);
+        boolean shellInline = codeInterpreter != null && hasHostedShell(body);
+        boolean toolSearchInline = hasServerToolSearch(body);
+        List<String> usedContainers = new ArrayList<>();
+        if (codeInline || shellInline) {
+            String owner = com.llmate.codeinterpreter.CodeInterpreterService.ownerOf(headers);
+            String[] ci = codeInterpreterContainer(body, owner);
+            String memory = ci[1];
+            List<OpenAiFileFetcher.Fetched> uploads = codeInterpreterFiles(body, owner);
+            boolean withOutputs = body.get("include") instanceof List<?> inc && inc.contains("code_interpreter_call.outputs");
+            String[] container = {ci[0]};
+            if (container[0] == null) {
+                // a resume goes on in the container the program's earlier calls used
+                for (Map<String, Object> it : turnItems(body, convId, inputs)) {
+                    if (!ProgramBridge.isInnerCall(it)) {
+                        continue;
+                    }
+                    if ("code_interpreter_call".equals(it.get("type")) && it.get("container_id") instanceof String id) {
+                        container[0] = id;
+                    } else if ("shell_call".equals(it.get("type")) && it.get("environment") instanceof Map<?, ?> env
+                            && env.get("container_id") instanceof String id) {
+                        container[0] = id;
+                    }
+                }
+            }
+            java.util.function.Supplier<String> ensure = () -> {
+                if (container[0] == null || !codeInterpreter.alive(container[0])) {
+                    container[0] = codeInterpreter.create(owner, memory);
+                    for (OpenAiFileFetcher.Fetched f : uploads) {
+                        codeInterpreter.addFile(owner, container[0], f.filename(), f.data());
+                    }
+                }
+                return container[0];
+            };
+            if (shellInline) {
+                hosted.put(ProgramBridge.SHELL_TOOL, args -> {
+                    try {
+                        ensure.get();
+                        usedContainers.add(container[0]);
+                        Object[] ran = shellRun(owner, container[0], new LlmToolCall(newId("call_"), "shell", args));
+                        @SuppressWarnings("unchecked")
+                        List<Map<String, Object>> items = new ArrayList<>((List<Map<String, Object>>) ran[0]);
+                        Map<String, Object> call = items.get(0);
+                        call.put("output_text", ran[1]);
+                        call.put("_after", new ArrayList<>(items.subList(1, items.size())));
+                        return call;
+                    } catch (RuntimeException e) {
+                        return failedHosted("shell_call", "Error: the commands could not be run: " + e.getMessage());
+                    }
+                });
+            }
+            if (codeInline) hosted.put(ProgramBridge.CODE_TOOL, args -> {
+                String src = "";
+                try {
+                    Object v = MAPPER.readValue(args == null || args.equals("null") ? "{}" : args, Map.class).get("code");
+                    src = v == null ? "" : String.valueOf(v);
+                } catch (Exception e) {
+                    // no code
+                }
+                if (src.isBlank()) {
+                    return failedHosted("code_interpreter_call", "Error: code_interpreter needs a 'code' string.");
+                }
+                try {
+                    ensure.get();
+                    var r = codeInterpreter.exec(owner, container[0], src);
+                    usedContainers.add(container[0]);
+                    Map<String, Object> item = codeInterpreterItem(container[0], src, r, withOutputs);
+                    item.put("output_text", codeFeedback(r));
+                    return item;
+                } catch (RuntimeException e) {
+                    return failedHosted("code_interpreter_call", "Error: the code could not be run: " + e.getMessage());
+                }
+            });
+        }
+        if (toolSearchInline) {
+            // tools.tool_search({query}) finds deferred tools; the program reads their names, and may call those it is allowed to
+            hosted.put(ProgramBridge.SEARCH_TOOL, args -> {
+                LlmToolCall tc = new LlmToolCall(newId("call_"), TOOL_SEARCH_FN, args == null || args.equals("null") ? "{}" : args);
+                List<Map<String, Object>> found = searchDeferredTools(body, searchQueryOf(tc), TOOL_SEARCH_MAX_RESULTS);
+                Map<String, Object> searchItem = toolSearchCallItem(tc, "completed");
+                searchItem.put("execution", "server");
+                Map<String, Object> outItem = new LinkedHashMap<>();
+                outItem.put("id", newId("tso_"));
+                outItem.put("type", "tool_search_output");
+                outItem.put("call_id", tc.id());
+                outItem.put("execution", "server");
+                outItem.put("tools", found);
+                outItem.put("status", "completed");
+                searchItem.put("output_text", loadedToolsText(found));
+                searchItem.put("_after", new ArrayList<>(List.of(outItem)));
+                return searchItem;
+            });
+        }
+        List<Map<String, Object>> output = new ArrayList<>();
+        List<Map<String, Object>> resolved = new ArrayList<>();
+        boolean suspended = false;
+        // 1. programs of the turn the client has answered calls of: run them again
+        List<Map<String, Object>> turn = turnItems(body, convId, inputs);
+        for (ProgramBridge.OpenProgram op : ProgramBridge.openPrograms(turn)) {
+            String code = String.valueOf(op.program().get("code"));
+            if (!programs.verify(String.valueOf(op.program().get("call_id")), code,
+                    op.program().get("fingerprint") instanceof String f ? f : null)) {
+                throw new OpenAiController.OpenAiBadRequest("the fingerprint of program '" + op.program().get("call_id")
+                        + "' does not match its code", "input", "invalid_value");
+            }
+            ProgramStep step = programStep(op.program(), op.answered(), allowed, false, inline, hosted);
+            output.addAll(step.items());
+            if (step.suspended()) {
+                suspended = true;
+            } else {
+                Map<String, Object> res = new LinkedHashMap<>();
+                res.put("type", "function_call_output");
+                res.put("call_id", op.program().get("call_id"));
+                res.put("output", step.feedback());
+                resolved.add(res);
+            }
+        }
+        long created = System.currentTimeMillis() / 1000;
+        if (suspended) {
+            // the transcript to keep: what came before and this input, without the outputs of the program's own calls
+            List<Map<String, Object>> kept = (List<Map<String, Object>>) chatBody.get("messages");
+            List<Map<String, Object>> fresh = new ArrayList<>();
+            if (Boolean.TRUE.equals(chatBody.get("_instructions"))) {
+                fresh.add(kept.get(0));
+            }
+            fresh.addAll(history);
+            ProgramBridge.forChat(inputs, turn).forEach(i -> addItem(fresh, i));
+            kept.clear();
+            kept.addAll(fresh);
+            Map<String, Object> resp = response(body, respId, null, created, "completed", null, output, null);
+            saver.save(resp, null);
+            return ResponseEntity.ok().contentType(MediaType.APPLICATION_JSON).<Object>body(resp);
+        }
+        // 2. the model goes on from the input, the programs that ended, and the programs it writes
+        Map<String, Object> prepared = new LinkedHashMap<>(body);
+        if ((searchInline || imageInline || codeInline || shellInline || toolSearchInline) && body.get("tools") instanceof List<?> all) {
+            // the program searches, draws and runs code; the model does not get those tools too
+            prepared.put("tools", all.stream().filter(t -> !(t instanceof Map<?, ?> m && (searchInline && ResponsesForwarder.isWebSearch(m.get("type"))
+                    || imageInline && IMAGE_GENERATION.equals(m.get("type")) || codeInline && CODE_INTERPRETER.equals(m.get("type"))
+                    || shellInline && hostedShell(m) || toolSearchInline && serverToolSearch(m)))).toList());
+        }
+        List<Map<String, Object>> input = new ArrayList<>(ProgramBridge.forChat(inputs, turn));
+        input.addAll(resolved);
+        prepared.put("input", input);
+        Map<String, Object> chat = toChatBody(prepared, history);
+        List<Map<String, Object>> messages = new ArrayList<>((List<Map<String, Object>>) chat.get("messages"));
+        Set<String> custom = customToolNames(body);
+        Integer cap = maxToolCalls(body);
+        int programCount = 0;
+        LlmChatResponse last;
+        Map<String, Object> answer;
+        for (int round = 0; ; round++) {
+            boolean toolsLeft = round < cfg.getMaxRounds() && (cap == null || programCount < cap);
+            Map<String, Object> req;
+            if (toolsLeft) {
+                req = new LinkedHashMap<>(chat);
+                req.put("messages", messages);
+                if (round > 0) {
+                    req.remove("tool_choice");
+                }
+            } else {
+                req = answerRequest(chat, messages);
+            }
+            last = gateway.chat(OpenAiController.toChatRequest(req, headers));
+            LlmMessage m = last.getChoices() == null || last.getChoices().isEmpty() ? null : last.getChoices().get(0).getMessage();
+            List<LlmToolCall> calls = m == null || !m.hasToolCalls() ? List.of() : m.getToolCalls();
+            List<Map<String, Object>> round_ = new ArrayList<>();
+            boolean waits = false;
+            boolean others = false;
+            List<Map<String, Object>> feedback = new ArrayList<>();
+            for (Map<String, Object> item : outputOf(last, custom)) {
+                if (!"function_call".equals(item.get("type")) || !ProgramBridge.FN.equals(item.get("name"))) {
+                    others |= "function_call".equals(item.get("type")) || "custom_tool_call".equals(item.get("type"));
+                    round_.add(item);
+                    continue;
+                }
+                programCount++;
+                String code = ProgramBridge.codeOf((String) item.get("arguments"));
+                String callId = String.valueOf(item.get("call_id"));
+                Map<String, Object> program = new LinkedHashMap<>();
+                program.put("id", newId("pg_"));
+                program.put("type", "program");
+                program.put("call_id", callId);
+                program.put("code", code == null ? "" : code);
+                program.put("fingerprint", programs.fingerprint(callId, code == null ? "" : code));
+                ProgramStep step;
+                if (code == null || code.length() > cfg.getMaxProgramChars()) {
+                    Map<String, Object> out = new LinkedHashMap<>();
+                    out.put("id", newId("pgo_"));
+                    out.put("type", "program_output");
+                    out.put("call_id", callId);
+                    out.put("result", code == null ? "Program not run: 'code' must be a string."
+                            : "Program not run: longer than " + cfg.getMaxProgramChars() + " characters.");
+                    out.put("status", "incomplete");
+                    step = new ProgramStep(List.of(program, out), false, String.valueOf(out.get("result")));
+                } else {
+                    step = programStep(program, List.of(), allowed, true, inline, hosted);
+                }
+                round_.addAll(step.items());
+                waits |= step.suspended();
+                if (!step.suspended()) {
+                    Map<String, Object> call = new LinkedHashMap<>();
+                    call.put("type", "function_call");
+                    call.put("call_id", callId);
+                    call.put("name", ProgramBridge.FN);
+                    call.put("arguments", item.get("arguments"));
+                    Map<String, Object> res = new LinkedHashMap<>();
+                    res.put("type", "function_call_output");
+                    res.put("call_id", callId);
+                    res.put("output", step.feedback());
+                    feedback.add(call);
+                    feedback.add(res);
+                }
+            }
+            output.addAll(round_);
+            if (!toolsLeft || calls.stream().noneMatch(c -> ProgramBridge.FN.equals(c.name())) || waits || others) {
+                answer = answerOf(round_);
+                break;
+            }
+            feedback.forEach(i -> addItem(messages, i));
+        }
+        // each container is paid once, by the first response that ran code in it
+        double price = codeInline || shellInline ? codeInterpreter.config().getContainerPrice() : 0;
+        long charged = price > 0 ? usedContainers.stream().distinct().filter(codeInterpreter::charge).count() : 0;
+        if (charged > 0) {
+            gateway.recordSpendOfServed(last.getServedBy(), price * charged);
+        }
+        // the chat transcript to keep holds the rounds the server ran
+        List<Map<String, Object>> kept = (List<Map<String, Object>>) chatBody.get("messages");
+        kept.clear();
+        kept.addAll(messages);
+        Map<String, Object> resp = response(body, respId, last.getModel(), seconds(last), "completed", null, output, last.getUsage());
+        saver.save(resp, answer);
         return OpenAiController.withRateLimit(ResponseEntity.ok(), gateway, last.getServedBy())
                 .contentType(MediaType.APPLICATION_JSON).<Object>body(resp);
     }
@@ -1482,6 +1926,23 @@ public class OpenAiResponsesController {
         saver.save(resp, answerOf(output));
         return OpenAiController.withRateLimit(ResponseEntity.ok(), gateway, last.getServedBy())
                 .contentType(MediaType.APPLICATION_JSON).<Object>body(resp);
+    }
+
+    @SuppressWarnings("unchecked")
+    private static Map<String, Object> imageGenerationTool(Map<String, Object> body) {
+        return (Map<String, Object>) ((List<?>) body.get("tools")).stream()
+                .filter(t -> t instanceof Map<?, ?> m && IMAGE_GENERATION.equals(m.get("type"))).findFirst().orElseThrow();
+    }
+
+    /** A hosted call item of a program that failed; {@code error} is what the program reads. */
+    private static Map<String, Object> failedHosted(String type, String error) {
+        Map<String, Object> item = new LinkedHashMap<>();
+        item.put("id", newId("ig_"));
+        item.put("type", type);
+        item.put("status", "failed");
+        item.put("result", null);
+        item.put("error", error);
+        return item;
     }
 
     /** One {@code image_generation_call} item: the tool's settings go to the images gateway, the picture comes back as base64. */
@@ -2874,7 +3335,7 @@ public class OpenAiResponsesController {
             }
         }
         List<Map<String, Object>> out = new ArrayList<>();
-        for (Map<String, Object> item : c.items()) {
+        for (Map<String, Object> item : ProgramBridge.forChat(c.items())) {
             if ("mcp_approval_request".equals(item.get("type"))) {
                 if (!answered.contains(String.valueOf(item.get("id")))) {
                     Map<String, Object> call = new LinkedHashMap<>();
@@ -2908,7 +3369,9 @@ public class OpenAiResponsesController {
         for (int i = skipFirst ? 1 : 0; i < sent.size(); i++) {
             out.add(sent.get(i));
         }
-        out.add(answer);
+        if (answer != null) {
+            out.add(answer);
+        }
         return out;
     }
 
@@ -2946,7 +3409,12 @@ public class OpenAiResponsesController {
                         text.append(pm.get("text"));
                     }
                 }
-            } else if ("function_call".equals(it.get("type"))) {
+            } else if ("program".equals(it.get("type"))) {
+                // a program that ended in this output is the server's business; one still waiting is the model's open call
+                if (output.stream().noneMatch(o -> "program_output".equals(o.get("type")) && java.util.Objects.equals(o.get("call_id"), it.get("call_id")))) {
+                    calls.add(new LlmToolCall((String) it.get("call_id"), ProgramBridge.FN, ProgramBridge.argumentsOf(String.valueOf(it.get("code")))));
+                }
+            } else if ("function_call".equals(it.get("type")) && !ProgramBridge.isInnerCall(it)) {
                 calls.add(new LlmToolCall((String) it.get("call_id"), chatNameOf(it), (String) it.get("arguments")));
             } else if ("custom_tool_call".equals(it.get("type"))) {
                 calls.add(new LlmToolCall((String) it.get("call_id"), (String) it.get("name"), wrapCustomInput(it.get("input"))));
@@ -3240,6 +3708,13 @@ public class OpenAiResponsesController {
                 if ("mcp".equals(tm.get("type"))) {
                     continue; // resolved by the gateway (mcpLoop)
                 }
+                if (ProgramBridge.TOOL.equals(tm.get("type"))) {
+                    out.add(ProgramBridge.function(b));
+                    continue;
+                }
+                if ("function".equals(tm.get("type")) && !ProgramBridge.allowsCaller(tm, "direct")) {
+                    continue; // only a program calls it
+                }
                 if ("function".equals(tm.get("type")) && Boolean.TRUE.equals(tm.get("defer_loading"))) {
                     continue; // discovered through tool_search: the chat model sees it once a tool_search_output loads it
                 }
@@ -3315,6 +3790,8 @@ public class OpenAiResponsesController {
         Object tc = b.get("tool_choice");
         if (tc instanceof Map<?, ?> m && ("function".equals(m.get("type")) || "custom".equals(m.get("type"))) && m.get("name") != null) {
             c.put("tool_choice", Map.of("type", "function", "function", Map.of("name", chatToolName(b, String.valueOf(m.get("name"))))));
+        } else if (tc instanceof Map<?, ?> m && ProgramBridge.TOOL.equals(m.get("type"))) {
+            c.put("tool_choice", Map.of("type", "function", "function", Map.of("name", ProgramBridge.FN)));
         } else if (tc instanceof Map<?, ?> m && CODE_INTERPRETER.equals(m.get("type"))) {
             c.put("tool_choice", Map.of("type", "function", "function", Map.of("name", CODE_INTERPRETER_FN)));
         } else if (tc instanceof Map<?, ?> m && SHELL_TOOL_TYPES.contains(m.get("type"))) {

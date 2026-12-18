@@ -23,7 +23,7 @@ class ResponsesToolAliasTest {
 
     @Test
     void unemulatedToolTypesAnswerAPrecise400() {
-        for (String type : List.of("programmatic_tool_calling")) {
+        for (String type : List.of("future_tool_type")) {
             assertThatThrownBy(() -> OpenAiResponsesController.toChatBody(body(type), List.of()))
                     .isInstanceOf(OpenAiController.OpenAiBadRequest.class)
                     .hasMessageContaining("'" + type + "' is not supported");

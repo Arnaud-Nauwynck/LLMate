@@ -50,6 +50,7 @@ public class LlmateProperties {
     private final McpConfig mcp = new McpConfig();
     private final WebSearchConfig websearch = new WebSearchConfig();
     private final CodeInterpreterConfig codeInterpreter = new CodeInterpreterConfig();
+    private final ProgrammaticToolCallingConfig programmaticToolCalling = new ProgrammaticToolCallingConfig();
     private final FilesConfig files = new FilesConfig();
     private final ModerationConfig moderation = new ModerationConfig();
     private List<ModelEntry> modelList = new ArrayList<>();
@@ -411,6 +412,43 @@ public class LlmateProperties {
         public void setMaxResults(int v) { this.maxResults = v; }
         public int getTimeoutSeconds() { return timeoutSeconds; }
         public void setTimeoutSeconds(int v) { this.timeoutSeconds = v; }
+    }
+
+    public ProgrammaticToolCallingConfig getProgrammaticToolCalling() {
+        return programmaticToolCalling;
+    }
+
+    /**
+     * The {@code programmatic_tool_calling} tool of {@code /v1/responses}: the model writes JavaScript that calls the request's
+     * tools, run by LLMate in an embedded isolate ({@code llmate.programmatic-tool-calling.*}). Off by default.
+     */
+    public static class ProgrammaticToolCallingConfig {
+        /** Turns the emulation on; without it the tool is forwarded to an openai-passthrough deployment or refused. */
+        private boolean enabled;
+        /** HMAC key of the program fingerprints; random per instance when unset (set it to resume across instances). */
+        private String secret;
+        private int maxProgramChars = 100_000;
+        /** Wall-clock limit of one run (each resume runs the program again from its start), in milliseconds. */
+        private long maxRunMillis = 5_000;
+        private long maxStatements = 10_000_000L;
+        /** Tool calls of one program. */
+        private int maxToolCalls = 50;
+        /** Model rounds of one response; the answer is then asked for without the tool. */
+        private int maxRounds = 6;
+        public boolean isEnabled() { return enabled; }
+        public void setEnabled(boolean v) { this.enabled = v; }
+        public String getSecret() { return secret; }
+        public void setSecret(String v) { this.secret = v; }
+        public int getMaxProgramChars() { return maxProgramChars; }
+        public void setMaxProgramChars(int v) { this.maxProgramChars = v; }
+        public long getMaxRunMillis() { return maxRunMillis; }
+        public void setMaxRunMillis(long v) { this.maxRunMillis = v; }
+        public long getMaxStatements() { return maxStatements; }
+        public void setMaxStatements(long v) { this.maxStatements = v; }
+        public int getMaxToolCalls() { return maxToolCalls; }
+        public void setMaxToolCalls(int v) { this.maxToolCalls = v; }
+        public int getMaxRounds() { return maxRounds; }
+        public void setMaxRounds(int v) { this.maxRounds = v; }
     }
 
     public CodeInterpreterConfig getCodeInterpreter() {

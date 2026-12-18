@@ -78,6 +78,11 @@ final class ResponsesForwarder {
 
     /** As above; with {@code emulateCode} the {@code code_interpreter} tool counts as bridged (run by LLMate in a sandbox). */
     static Optional<String> hostedTool(Map<String, Object> body, boolean emulateImage, boolean emulateCode) {
+        return hostedTool(body, emulateImage, emulateCode, false);
+    }
+
+    /** As above; with {@code emulateProgram} the {@code programmatic_tool_calling} tool counts as bridged (run by LLMate). */
+    static Optional<String> hostedTool(Map<String, Object> body, boolean emulateImage, boolean emulateCode, boolean emulateProgram) {
         if (!(body.get("tools") instanceof List<?> tools)) {
             return Optional.empty();
         }
@@ -86,6 +91,7 @@ final class ResponsesForwarder {
                     && !(emulateImage && "image_generation".equals(m.get("type")))
                     && !(emulateCode && "code_interpreter".equals(m.get("type")))
                     && !(emulateCode && OpenAiResponsesController.hostedShell(m))
+                    && !(emulateImage && emulateProgram && "programmatic_tool_calling".equals(m.get("type")))
                     // with emulation allowed (no wire deployment serves the model) LLMate runs a server tool_search itself
                     && !(emulateImage && OpenAiResponsesController.serverToolSearch(m))) {
                 return Optional.of(String.valueOf(m.get("type")));

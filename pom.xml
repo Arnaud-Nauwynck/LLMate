@@ -19,6 +19,7 @@
     <properties>
         <java.version>25</java.version>
         <spring-boot.version>4.2.0</spring-boot.version>
+        <graalvm.version>25.0.5</graalvm.version>
         <spring-ai.version>2.1.0</spring-ai.version>
         <jedis.version>8.1.0</jedis.version>
         <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
@@ -46,6 +47,19 @@
     </dependencyManagement>
 
     <dependencies>
+        <!-- GraalJS: runs the JavaScript of programmatic_tool_calling in a context with no host access
+             (com.llmate.programs, LLMate_work-3lh.21). -->
+        <dependency>
+            <groupId>org.graalvm.polyglot</groupId>
+            <artifactId>polyglot</artifactId>
+            <version>${graalvm.version}</version>
+        </dependency>
+        <dependency>
+            <groupId>org.graalvm.polyglot</groupId>
+            <artifactId>js</artifactId>
+            <version>${graalvm.version}</version>
+            <type>pom</type>
+        </dependency>
         <!-- Hugging Face tokenizers (native library fetched by DJL on first use). Reached only through
              com.llmate.routing.tokenizer.TokenizerProvider; unused unless llmate.routing.tokenizers is set. -->
         <dependency>

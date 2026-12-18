@@ -159,6 +159,45 @@ class ResponsesHostedToolsForwardTest {
         m.perform(get("/v1/responses/resp_up2")).andExpect(status().isOk());
     }
 
+    /** An upstream audio answer: its response.audio.* events reach the client unchanged, the audio fields go up raw. */
+    @Test
+    void upstreamAudioEventsAreRelayedUnchanged() throws Exception {
+        Wire w = new Wire(Set.of(LlmCapability.PASSTHROUGH, LlmCapability.CHAT));
+        w.events = """
+            event: response.created
+            data: {"type":"response.created","response":{"id":"resp_up3","status":"in_progress"}}
+
+            event: response.audio.delta
+            data: {"type":"response.audio.delta","response_id":"resp_up3","delta":"UklGRg==","sequence_number":1}
+
+            event: response.audio.transcript.delta
+            data: {"type":"response.audio.transcript.delta","response_id":"resp_up3","delta":"Hi","sequence_number":2}
+
+            event: response.audio.done
+            data: {"type":"response.audio.done","response_id":"resp_up3","sequence_number":3}
+
+            event: response.completed
+            data: {"type":"response.completed","response":{"id":"resp_up3","status":"completed","usage":{"input_tokens":1,"output_tokens":1}}}
+
+            """;
+        MockMvc m = mvc(w);
+        var started = m.perform(post("/v1/responses").contentType(MediaType.APPLICATION_JSON).content("""
+                {"model":"g","input":"say hi","stream":true,"modalities":["text","audio"],
+                 "audio":{"voice":"alloy","format":"wav"},"tools":[{"type":"image_generation"}]}""")).andReturn();
+        var res = m.perform(asyncDispatch(started)).andExpect(status().isOk()).andReturn().getResponse();
+        String out = res.getContentAsString();
+        for (int i = 0; i < 100 && !out.contains("response.completed"); i++) {
+            Thread.sleep(20);
+            out = res.getContentAsString();
+        }
+        assertThat(out).contains("event:response.audio.delta",
+                "data: {\"type\":\"response.audio.delta\",\"response_id\":\"resp_up3\",\"delta\":\"UklGRg==\",\"sequence_number\":1}",
+                "event:response.audio.transcript.delta", "event:response.audio.done");
+        String sent = new String(w.calls.get(0).body(), StandardCharsets.UTF_8);
+        assertThat(com.jayway.jsonpath.JsonPath.<List<Object>>read(sent, "$.modalities")).containsExactly("text", "audio");
+        assertThat((String) com.jayway.jsonpath.JsonPath.read(sent, "$.audio.voice")).isEqualTo("alloy");
+    }
+
     @Test
     void forwardedCallAppendsItsItemsToTheConversation() throws Exception {
         Wire w = new Wire(Set.of(LlmCapability.PASSTHROUGH, LlmCapability.CHAT));

@@ -132,6 +132,16 @@ class ResponsesSpecContractTest {
     }
 
     @Test
+    void streamedAudioEventsConformToResponseStreamEvent() {
+        List<JsonNode> events = stream(Flux.just(
+                LlmStreamChunk.builder().id("x").model("m").audioDelta(Map.of("id", "audio_1", "data", "UklGRg==", "transcript", "Hi")).build(),
+                LlmStreamChunk.builder().id("x").model("m").finished(true).finishReason("stop").build()));
+        assertThat(types(events)).contains("response.audio.delta", "response.audio.transcript.delta",
+                "response.audio.transcript.done", "response.audio.done", "response.completed");
+        events.forEach(ResponsesSpecContractTest::assertEvent);
+    }
+
+    @Test
     void replayedImageGenerationCallEventsConform() {
         Map<String, Object> item = new HashMap<>();
         item.put("id", "ig_1");

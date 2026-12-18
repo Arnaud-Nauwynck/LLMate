@@ -129,6 +129,7 @@ public class OpenAiResponsesController {
                                     ? responses(body, headers, true, codeInterpreter != null, false) : Mono.error(e))
                     : forwarded;
         }
+        checkAudioOutput(body);
         Integer compactAt = compactThreshold(body);
         if (compactAt != null) {
             return withCompaction(body, headers, compactAt);
@@ -3613,6 +3614,30 @@ public class OpenAiResponsesController {
         this.rag = rag;
     }
 
+    /**
+     * True when the request asks for an audio answer: LLMate's extension of {@code /responses} with the Chat Completions
+     * fields {@code modalities} (containing {@code audio}) and {@code audio} ({@code voice}, {@code format}).
+     */
+    static boolean audioOutputRequested(Map<String, Object> b) {
+        return b.get("audio") != null
+                || (b.get("modalities") instanceof List<?> l && l.stream().anyMatch(v -> "audio".equals(String.valueOf(v))));
+    }
+
+    /**
+     * An audio answer is streamed only ({@code response.audio.*} events): a response object has no place for audio, so a
+     * non-streamed or background request asking for one is refused rather than answered without it.
+     */
+    static void checkAudioOutput(Map<String, Object> b) {
+        if (b.get("modalities") != null && !(b.get("modalities") instanceof List<?>)) {
+            throw new OpenAiController.OpenAiBadRequest("'modalities' must be an array", "modalities", "invalid_type");
+        }
+        if (audioOutputRequested(b) && (!Boolean.TRUE.equals(b.get("stream")) || Boolean.TRUE.equals(b.get("background")))) {
+            throw new OpenAiController.OpenAiBadRequest("audio output ('modalities' with 'audio') is streamed only: set 'stream'"
+                    + " to true, without 'background'", Boolean.TRUE.equals(b.get("background")) ? "background" : "stream",
+                    "unsupported_parameter");
+        }
+    }
+
     /** Responses request body to a chat-completions body (OpenAI shape), consumed by {@code toChatRequest}. */
     @SuppressWarnings("unchecked")
     static Map<String, Object> toChatBody(Map<String, Object> b, List<Map<String, Object>> history) {
@@ -3628,8 +3653,9 @@ public class OpenAiResponsesController {
                 c.put(k, b.get(k));
             }
         }
+        // modalities / audio: LLMate's audio-answer extension (checkAudioOutput), passed on as the chat fields
         for (String k : List.of("parallel_tool_calls", "service_tier", "top_logprobs", "prompt_cache_key",
-                "prompt_cache_retention", "safety_identifier", "metadata")) {
+                "prompt_cache_retention", "safety_identifier", "metadata", "modalities", "audio")) {
             if (b.get(k) != null) {
                 c.put(k, b.get(k));
             }
@@ -4962,6 +4988,8 @@ public class OpenAiResponsesController {
         // the message item is opened by a text or a refusal delta; the text part (started) and the refusal part are separate
         boolean[] itemOpen = {false};
         boolean[] refusalOpen = {false};
+        boolean[] audioSeen = {false};
+        boolean[] transcriptSeen = {false};
         int[] refusalCi = {0};
         int[] textCi = {0};
         int[] partCount = {0}; // each content part of the message gets the next content_index, in the order it opens
@@ -5026,7 +5054,19 @@ public class OpenAiResponsesController {
                 out.add(ev(seq, "response.refusal.delta", fields("item_id", msgId, "output_index", msgIdx[0],
                         "content_index", refusalCi[0], "delta", rf)));
             }
+            Map<String, Object> audio = c.getAudioDelta();
+            if (audio != null && audio.get("data") instanceof String data && !data.isEmpty()) {
+                audioSeen[0] = true;
+                out.add(ev(seq, "response.audio.delta", fields("response_id", respId, "delta", data)));
+            }
+            String transcript = audio != null && audio.get("transcript") instanceof String t ? t : null;
             String d = c.getDeltaContent();
+            if (transcript != null && !transcript.isEmpty()) {
+                // the transcript is the text of an audio answer: its own events, and the message text (spec-valid output)
+                transcriptSeen[0] = true;
+                out.add(ev(seq, "response.audio.transcript.delta", fields("response_id", respId, "delta", transcript)));
+                d = d == null || d.isEmpty() ? transcript : d + transcript;
+            }
             if (d != null && !d.isEmpty()) {
                 if (reasoningOpen[0]) {
                     done.put(reasoningIdx[0], closeReasoning(out, seq, reasoningId[0], reasoningIdx[0], reasoning.toString()));
@@ -5056,6 +5096,12 @@ public class OpenAiResponsesController {
                 if (reasoningOpen[0]) {
                     done.put(reasoningIdx[0], closeReasoning(out, seq, reasoningId[0], reasoningIdx[0], reasoning.toString()));
                     reasoningOpen[0] = false;
+                }
+                if (transcriptSeen[0]) {
+                    out.add(ev(seq, "response.audio.transcript.done", fields("response_id", respId)));
+                }
+                if (audioSeen[0]) {
+                    out.add(ev(seq, "response.audio.done", fields("response_id", respId)));
                 }
                 for (Map<String, Object> cit : citations) {
                     openText.accept(out);

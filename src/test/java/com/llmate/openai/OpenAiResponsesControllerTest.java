@@ -87,6 +87,18 @@ class OpenAiResponsesControllerTest {
                 .andExpect(jsonPath("$.error.param").value("tools"));
     }
 
+    /** An audio answer (LLMate extension) is streamed only: a blocking request asking for one is a 400, not a silent drop. */
+    @Test
+    void aBlockingAudioRequestIsRefused() throws Exception {
+        var f = RouterTestSupportAccess.scripted("a", "x");
+        mvc(f).perform(post("/v1/responses").contentType(MediaType.APPLICATION_JSON)
+                .content("{\"model\":\"a/m\",\"input\":\"hi\",\"modalities\":[\"text\",\"audio\"],"
+                        + "\"audio\":{\"voice\":\"alloy\",\"format\":\"wav\"}}"))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.error.param").value("stream"))
+                .andExpect(jsonPath("$.error.code").value("unsupported_parameter"));
+    }
+
     @Test
     void chatEquivalentFieldsAreForwardedAndTheOthersRefused() {
         var body = new java.util.LinkedHashMap<String, Object>();
